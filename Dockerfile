@@ -35,6 +35,7 @@ COPY --from=builder /app/frontend/package.json ./frontend/package.json
 COPY --from=builder /app/frontend/node_modules ./frontend/node_modules
 COPY --from=builder /app/frontend/.next ./frontend/.next
 COPY --from=builder /app/frontend/public ./frontend/public
+COPY --from=builder /app/frontend/src ./frontend/src
 COPY --from=builder /app/frontend/next.config.ts ./frontend/next.config.ts
 COPY --from=builder /app/frontend/tsconfig.json ./frontend/tsconfig.json
 
