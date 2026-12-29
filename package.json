@@ -1,0 +1,32 @@
+{
+  "name": "veltro-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:backend": "npm --workspace=backend run dev",
+    "dev:worker": "npm --workspace=backend run worker",
+    "dev:frontend": "npm --workspace=frontend run dev",
+    "start": "node backend/scripts/with-root-env.mjs node backend/dist/server.js",
+    "start:backend": "npm --workspace=backend run start",
+    "start:worker": "npm --workspace=backend run worker:start",
+    "start:frontend": "npm --workspace=frontend run start",
+    "build:backend": "npm --workspace=backend run build",
+    "build:frontend": "npm --workspace=frontend run build",
+    "build": "npm run build:backend && npm run build:frontend",
+    "lint:frontend": "npm --workspace=frontend run lint",
+    "db:migrate": "npm --workspace=backend run db:migrate",
+    "db:deploy": "node backend/scripts/with-root-env.mjs prisma migrate deploy --schema=backend/prisma/schema.prisma",
+    "db:seed": "npm --workspace=backend run db:seed",
+    "gen:secrets": "npm --workspace=backend run gen:secrets",
+    "test:backend": "npm --workspace=backend run test",
+    "test:verification": "npm --workspace=backend run test:verification"
+  }
+}

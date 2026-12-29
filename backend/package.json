@@ -1,0 +1,54 @@
+{
+  "name": "@veltro/backend",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "scripts": {
+    "dev": "node scripts/with-root-env.mjs tsx watch --exclude ../frontend --exclude ../frontend/** src/server.ts",
+    "worker": "node scripts/with-root-env.mjs tsx watch src/worker.ts",
+    "build": "node scripts/with-root-env.mjs prisma generate && node scripts/with-root-env.mjs tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "worker:start": "node dist/worker.js",
+    "db:generate": "node scripts/with-root-env.mjs prisma generate",
+    "db:migrate": "node scripts/with-root-env.mjs prisma migrate dev",
+    "db:deploy": "node scripts/with-root-env.mjs prisma migrate deploy",
+    "db:push": "node scripts/with-root-env.mjs prisma db push",
+    "db:seed": "node scripts/with-root-env.mjs tsx prisma/seed.ts",
+    "test": "node scripts/with-root-env.mjs vitest run tests/unit.test.ts",
+    "test:verification": "node scripts/with-root-env.mjs vitest run tests/verification.test.ts",
+    "gen:secrets": "node scripts/generate-secrets.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
+    "@prisma/client": "^6.5.0",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^8.0.0",
+    "jose": "^6.0.10",
+    "multer": "^1.4.5-lts.2",
+    "pino": "^9.6.0",
+    "pino-http": "^10.4.0",
+    "qrcode": "^1.5.4",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.8",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.13.10",
+    "@types/qrcode": "^1.5.5",
+    "@types/supertest": "^6.0.2",
+    "prisma": "^6.5.0",
+    "supertest": "^7.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}

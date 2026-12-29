@@ -1,0 +1,813 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum UserRole {
+  MEMBER
+  BUYER
+  SUPPORT
+  COMPLIANCE
+  TREASURY
+  ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  RESTRICTED
+  SUSPENDED
+}
+
+enum KycStatus {
+  NOT_STARTED
+  PENDING
+  APPROVED
+  ACTION_REQUIRED
+  RESTRICTED
+}
+
+enum RiskTier {
+  LOW
+  MEDIUM
+  HIGH
+  FROZEN
+}
+
+enum PaymentMethodType {
+  UPI
+  IMPS
+  NEFT
+  RTGS
+}
+
+enum PaymentMethodStatus {
+  ACTIVE
+  REVIEW_REQUIRED
+  REPLACED
+  COMPROMISED
+  SUSPENDED
+}
+
+enum BidStatus {
+  ACTIVE
+  PAUSED
+  CLOSED
+  EXPIRED
+}
+
+enum OrderState {
+  RESERVING
+  AWAITING_PAYMENT
+  PAYMENT_REPORTED
+  RELEASING
+  COMPLETED
+  CANCELLED
+  EXPIRED
+  DISPUTED
+  FAILED
+}
+
+enum DisputeReason {
+  MISSING_CREDIT
+  WRONG_AMOUNT
+  NAME_MISMATCH
+  LATE_TRANSFER
+  SUSPECTED_FRAUD
+  OTHER
+}
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  PENDING_APPROVAL
+  RESOLVED_RELEASE
+  RESOLVED_UNLOCK
+  ESCALATED
+  CLOSED
+}
+
+enum EvidenceScanState {
+  PENDING_SCAN
+  CLEAN
+  QUARANTINED
+}
+
+enum LedgerOwnerType {
+  USER
+  PLATFORM_FEE
+  CUSTODY_PENDING
+  CUSTODY_SETTLED
+  WITHDRAWAL_OUTBOUND
+  ADJUSTMENT
+}
+
+enum LedgerAccountKind {
+  AVAILABLE
+  RESERVED
+  PENDING_DEPOSIT
+  SYSTEM
+}
+
+enum DepositStatus {
+  PENDING
+  CONFIRMED
+  EXCEPTION_WRONG_ASSET
+  EXCEPTION_REORG
+  EXCEPTION_UNMATCHED
+  FAILED
+}
+
+enum WithdrawalStatus {
+  RESERVED
+  DISPATCHING
+  BROADCAST
+  SETTLED
+  FAILED
+  CANCELLED
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  DEAD_LETTER
+}
+
+enum ChallengePurpose {
+  RELEASE_ORDER
+  WITHDRAWAL
+  CHANGE_BANK_METHOD
+  PASSWORD_RECOVERY
+  PHONE_REGISTER
+}
+
+enum ChallengeMethod {
+  TOTP
+  PASSKEY_SIM
+  OTP
+}
+
+enum ChallengeStatus {
+  PENDING
+  VERIFIED
+  CONSUMED
+  EXPIRED
+}
+
+enum RiskHoldScope {
+  TRADING
+  WITHDRAWAL
+  ALL
+}
+
+enum BankVerificationStatus {
+  PENDING
+  VERIFIED
+  FAILED
+  EXPIRED
+  REVIEW_REQUIRED
+}
+
+enum ConfigStatus {
+  DRAFT
+  PENDING_APPROVAL
+  ACTIVE
+  SUPERSEDED
+}
+
+enum TreasuryExceptionStatus {
+  OPEN
+  INVESTIGATING
+  RESOLVED
+}
+
+model User {
+  id                  String        @id @default(cuid())
+  publicRef           String        @unique
+  phone               String        @unique
+  email               String?       @unique
+  phoneVerified       Boolean       @default(false)
+  passwordHash        String
+  displayName         String
+  role                UserRole      @default(MEMBER)
+  status              AccountStatus @default(ACTIVE)
+  riskTier            RiskTier      @default(LOW)
+  kycStatus           KycStatus     @default(NOT_STARTED)
+  tradingRestricted   Boolean       @default(false)
+  withdrawalHoldUntil DateTime?
+  totpSecretEnc       String?
+  totpEnabled         Boolean       @default(false)
+  passkeyRegistered   Boolean       @default(false)
+  consentVersion      String        @default("2026-12-v1")
+  tokenVersion        Int           @default(1)
+  dailyExposurePaise  BigInt        @default(50000000)
+  maxOpenOrders       Int           @default(5)
+  permittedMethods    String[]      @default(["UPI", "IMPS", "NEFT"])
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  sessions            AuthSession[]
+  challenges          AuthChallenge[]
+  kycChecks           KycCheck[]
+  paymentMethods      PaymentMethod[]
+  bids                Bid[]
+  sellerQuotes        Quote[]        @relation("SellerQuotes")
+  buyerQuotes         Quote[]        @relation("BuyerQuotes")
+  buyerOrders         Order[]        @relation("BuyerOrders")
+  sellerOrders        Order[]        @relation("SellerOrders")
+  paymentClaims       PaymentClaim[]
+  orderMessages       OrderMessage[]
+  openedDisputes      DisputeCase[]  @relation("OpenedDisputes")
+  reviewedDisputes    DisputeCase[]  @relation("ReviewedDisputes")
+  approvedDisputes    DisputeCase[]  @relation("ApprovedDisputes")
+  evidenceUploads     EvidenceFile[]
+  ledgerAccounts      LedgerAccount[]
+  depositAddresses    DepositAddress[]
+  depositTransactions DepositTransaction[]
+  withdrawals         WithdrawalRequest[]
+  riskHolds           RiskHold[]     @relation("UserRiskHolds")
+  createdHolds        RiskHold[]     @relation("CreatedRiskHolds")
+  liftedHolds         RiskHold[]     @relation("LiftedRiskHolds")
+  notifications       Notification[]
+  proposedConfigs     PlatformConfig[] @relation("ConfigProposer")
+  approvedConfigs     PlatformConfig[] @relation("ConfigApprover")
+  resolvedExceptions  TreasuryException[]
+  bankVerifySessions  BankVerificationSession[]
+}
+
+model AuthSession {
+  id               String    @id @default(cuid())
+  userId           String
+  audience         String    // "MEMBER" | "OPS"
+  refreshTokenHash String    @unique
+  deviceLabel      String
+  ipAddress        String
+  userAgent        String
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  lastSeenAt       DateTime  @default(now())
+  createdAt        DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+}
+
+model AuthChallenge {
+  id         String           @id @default(cuid())
+  userId     String
+  purpose    ChallengePurpose
+  orderId    String?
+  method     ChallengeMethod
+  codeHash   String?
+  status     ChallengeStatus  @default(PENDING)
+  expiresAt  DateTime
+  verifiedAt DateTime?
+  consumedAt DateTime?
+  createdAt  DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose, status])
+}
+
+model KycCheck {
+  id                String    @id @default(cuid())
+  userId            String
+  provider          String    @default("SANDBOX_KYC")
+  providerRef       String    @unique
+  decision          KycStatus
+  verifiedLegalName String?
+  reasonCode        String?
+  sessionUrl        String?
+  redirectUrl       String?
+  decidedAt         DateTime?
+  createdAt         DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model BankVerificationSession {
+  id                      String                 @id @default(cuid())
+  userId                  String
+  verificationId          String                 @unique
+  provider                String                 @default("SANDBOX_RPD")
+  providerRefId           String?
+  methodType              PaymentMethodType      @default(UPI)
+  requestedName           String
+  replaceMethodId         String?
+  qrDataUrl               String?
+  upiIntentUrl            String?
+  pennyDropUrl            String?
+  status                  BankVerificationStatus @default(PENDING)
+  verifiedBankAccountMask String?
+  verifiedIfsc            String?
+  verifiedUpiMask         String?
+  registeredName          String?
+  nameMatchScore          Int?
+  paymentMethodId         String?
+  expiresAt               DateTime
+  completedAt             DateTime?
+  createdAt               DateTime               @default(now())
+  updatedAt               DateTime               @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([status, expiresAt])
+}
+
+model PaymentMethod {
+  id                String              @id @default(cuid())
+  ownerId           String
+  methodType        PaymentMethodType
+  beneficiaryName   String
+  maskedAccount     String
+  accountDetailsEnc String
+  providerToken     String              @unique
+  nameMatchScore    Int                 @default(100)
+  version           Int                 @default(1)
+  status            PaymentMethodStatus @default(ACTIVE)
+  replacedById      String?
+  compromiseReason  String?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  owner        User    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  bids         Bid[]
+  buyerOrders  Order[] @relation("BuyerMethod")
+  sellerOrders Order[] @relation("SellerMethod")
+
+  @@index([ownerId, status])
+}
+
+model Bid {
+  id                String            @id @default(cuid())
+  publicBidId       String            @unique
+  buyerId           String
+  asset             String            @default("USDT")
+  fiat              String            @default("INR")
+  side              String            @default("BUY")
+  rate              Decimal           @db.Decimal(18, 4)
+  minPaise          BigInt
+  maxPaise          BigInt
+  totalUnits        BigInt
+  remainingUnits    BigInt
+  paymentMethodId   String
+  paymentMethodType PaymentMethodType
+  paymentWindowMin  Int               @default(15)
+  status            BidStatus         @default(ACTIVE)
+  version           Int               @default(1)
+  expiresAt         DateTime
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  buyer         User          @relation(fields: [buyerId], references: [id], onDelete: Cascade)
+  paymentMethod PaymentMethod @relation(fields: [paymentMethodId], references: [id])
+  quotes        Quote[]
+  orders        Order[]
+
+  @@index([status, asset, fiat, paymentMethodType])
+  @@index([buyerId, status])
+}
+
+model Quote {
+  id               String    @id @default(cuid())
+  bidId            String
+  bidVersion       Int
+  sellerId         String
+  buyerId          String
+  rate             Decimal   @db.Decimal(18, 4)
+  quantityUnits    BigInt
+  feeUnits         BigInt
+  requiredUnits    BigInt
+  grossPaise       BigInt
+  withholdingPaise BigInt
+  expectedPaise    BigInt
+  feeConfigVersion Int       @default(1)
+  taxConfigVersion Int       @default(1)
+  expiresAt        DateTime
+  usedAt           DateTime?
+  createdAt        DateTime  @default(now())
+
+  bid    Bid    @relation(fields: [bidId], references: [id])
+  seller User   @relation("SellerQuotes", fields: [sellerId], references: [id])
+  buyer  User   @relation("BuyerQuotes", fields: [buyerId], references: [id])
+  order  Order?
+
+  @@index([sellerId, createdAt])
+}
+
+model Order {
+  id                  String     @id @default(cuid())
+  publicOrderId       String     @unique
+  quoteId             String     @unique
+  bidId               String
+  bidVersion          Int
+  buyerId             String
+  sellerId            String
+  sellerMethodId      String
+  sellerMethodVersion Int
+  buyerMethodId       String
+  buyerMethodVersion  Int
+  state               OrderState @default(RESERVING)
+  rate                Decimal    @db.Decimal(18, 4)
+  quantityUnits       BigInt
+  feeUnits            BigInt
+  reservedUnits       BigInt
+  grossPaise          BigInt
+  withholdingPaise    BigInt
+  expectedPaise       BigInt
+  deadline            DateTime?
+  holdPartnerRef      String?    @unique
+  releasePartnerRef   String?    @unique
+  paidReportedAt      DateTime?
+  completedAt         DateTime?
+  cancelledAt         DateTime?
+  cancelReason        String?
+  frozenByDispute     Boolean    @default(false)
+  version             Int        @default(1)
+  snapshotJson        Json
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+
+  quote        Quote          @relation(fields: [quoteId], references: [id])
+  bid          Bid            @relation(fields: [bidId], references: [id])
+  buyer        User           @relation("BuyerOrders", fields: [buyerId], references: [id])
+  seller       User           @relation("SellerOrders", fields: [sellerId], references: [id])
+  sellerMethod PaymentMethod  @relation("SellerMethod", fields: [sellerMethodId], references: [id])
+  buyerMethod  PaymentMethod  @relation("BuyerMethod", fields: [buyerMethodId], references: [id])
+  paymentClaim PaymentClaim?
+  messages     OrderMessage[]
+  disputes     DisputeCase[]
+  journals     Journal[]
+
+  @@index([sellerId, state, createdAt])
+  @@index([buyerId, state, createdAt])
+  @@index([state, deadline])
+}
+
+model PaymentClaim {
+  id           String   @id @default(cuid())
+  orderId      String   @unique
+  buyerId      String
+  bankRef      String   // AES-256-GCM encrypted
+  bankRefHash  String
+  bankRefMask  String
+  paymentRail  String
+  claimedPaise BigInt
+  reportedAt   DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  buyer User  @relation(fields: [buyerId], references: [id])
+}
+
+model DisputeCase {
+  id                 String        @id @default(cuid())
+  caseRef            String        @unique
+  orderId            String
+  openedById         String
+  reason             DisputeReason
+  narrative          String
+  reference          String?
+  status             DisputeStatus @default(OPEN)
+  priority           Int           @default(2)
+  riskScore          Int           @default(30)
+  amountPaise        BigInt
+  isLinkedIncident   Boolean       @default(false)
+  responseDeadline   DateTime
+  escalatedAt        DateTime?
+  reviewerId         String?
+  proposedOutcome    String?
+  proposedNotes      String?
+  reviewedAt         DateTime?
+  approverId         String?
+  outcome            String?
+  resolutionSummary  String?
+  appealInstructions String?
+  approvedAt         DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  order         Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  openedBy      User           @relation("OpenedDisputes", fields: [openedById], references: [id])
+  reviewer      User?          @relation("ReviewedDisputes", fields: [reviewerId], references: [id])
+  approver      User?          @relation("ApprovedDisputes", fields: [approverId], references: [id])
+  evidenceFiles EvidenceFile[]
+
+  @@index([status, priority, createdAt])
+  @@index([orderId])
+}
+
+model EvidenceFile {
+  id               String            @id @default(cuid())
+  caseId           String
+  uploaderId       String
+  originalFilename String
+  objectKey        String            @unique
+  encryptionIv     String
+  encryptionTag    String
+  sha256           String
+  scanState        EvidenceScanState @default(PENDING_SCAN)
+  mimeType         String
+  sizeBytes        Int
+  createdAt        DateTime          @default(now())
+
+  disputeCase  DisputeCase   @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  uploader     User          @relation(fields: [uploaderId], references: [id])
+  evidenceBlob EvidenceBlob?
+
+  @@index([caseId])
+}
+
+model EvidenceBlob {
+  objectKey  String   @id
+  ciphertext Bytes
+  sizeBytes  Int
+  createdAt  DateTime @default(now())
+
+  evidenceFile EvidenceFile @relation(fields: [objectKey], references: [objectKey], onDelete: Cascade)
+}
+
+model OrderMessage {
+  id         String   @id @default(cuid())
+  orderId    String
+  senderId   String?
+  senderRole String
+  body       String
+  createdAt  DateTime @default(now())
+
+  order  Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  sender User? @relation(fields: [senderId], references: [id])
+
+  @@index([orderId, createdAt])
+}
+
+model LedgerAccount {
+  id           String            @id @default(cuid())
+  ownerKey     String            @unique
+  ownerType    LedgerOwnerType
+  userId       String?
+  asset        String            @default("USDT")
+  accountKind  LedgerAccountKind
+  balanceUnits BigInt            @default(0)
+  version      Int               @default(1)
+  updatedAt    DateTime          @updatedAt
+
+  user     User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  postings Posting[]
+
+  @@index([userId, asset, accountKind])
+}
+
+model Journal {
+  id             String   @id @default(cuid())
+  operationKey   String   @unique
+  orderId        String?
+  withdrawalId   String?
+  depositId      String?
+  kind           String
+  description    String
+  createdByActor String
+  createdAt      DateTime @default(now())
+
+  order    Order?    @relation(fields: [orderId], references: [id])
+  postings Posting[]
+
+  @@index([orderId])
+  @@index([createdAt])
+}
+
+model Posting {
+  id          String   @id @default(cuid())
+  journalId   String
+  accountId   String
+  asset       String   @default("USDT")
+  signedUnits BigInt
+  createdAt   DateTime @default(now())
+
+  journal Journal       @relation(fields: [journalId], references: [id], onDelete: Cascade)
+  account LedgerAccount @relation(fields: [accountId], references: [id])
+
+  @@index([journalId])
+  @@index([accountId, createdAt])
+}
+
+model PartnerEvent {
+  id         String   @id @default(cuid())
+  provider   String
+  eventId    String
+  eventType  String
+  payload    Json
+  status     String   @default("PROCESSED")
+  receivedAt DateTime @default(now())
+
+  @@unique([provider, eventId])
+}
+
+model OutboxEvent {
+  id          String       @id @default(cuid())
+  kind        String
+  payloadRef  String
+  payload     Json
+  status      OutboxStatus @default(PENDING)
+  attempts    Int          @default(0)
+  nextRunAt   DateTime     @default(now())
+  lockedBy    String?
+  lockedAt    DateTime?
+  lastError   String?
+  processedAt DateTime?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  @@index([status, nextRunAt])
+}
+
+model DepositAddress {
+  id             String    @id @default(cuid())
+  userId         String
+  network        String    @default("TRON_TRC20")
+  tokenContract  String
+  address        String    @unique
+  acknowledgedAt DateTime?
+  createdAt      DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, network])
+}
+
+model DepositTransaction {
+  id                    String        @id @default(cuid())
+  userId                String?
+  chain                 String
+  txHash                String
+  eventIndex            Int
+  tokenContract         String
+  toAddress             String
+  units                 BigInt
+  confirmations         Int           @default(0)
+  requiredConfirmations Int           @default(19)
+  screeningStatus       String        @default("PENDING")
+  status                DepositStatus @default(PENDING)
+  exceptionRef          String?
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@unique([chain, txHash, eventIndex])
+  @@index([userId, createdAt])
+}
+
+model WithdrawalRequest {
+  id              String           @id @default(cuid())
+  publicRef       String           @unique
+  userId          String
+  network         String           @default("TRON_TRC20")
+  toAddress       String
+  requestedUnits  BigInt
+  feeUnits        BigInt
+  netUnits        BigInt
+  challengeId     String
+  screeningStatus String           @default("PASSED")
+  status          WithdrawalStatus @default(RESERVED)
+  partnerRef      String?          @unique
+  txHash          String?
+  failureReason   String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model PartnerCustodyMock {
+  id               String   @id @default(cuid())
+  partnerHoldRef   String   @unique
+  orderId          String?
+  withdrawalId     String?
+  kind             String
+  status           String
+  amountUnits      BigInt
+  simulateBehavior String   @default("NORMAL")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+model IdempotencyRecord {
+  id             String   @id @default(cuid())
+  actorId        String
+  operation      String
+  idempotencyKey String
+  requestHash    String
+  statusCode     Int
+  responseBody   Json
+  createdAt      DateTime @default(now())
+  expiresAt      DateTime
+
+  @@unique([actorId, operation, idempotencyKey])
+  @@index([expiresAt])
+}
+
+model PlatformConfig {
+  id                    String       @id @default(cuid())
+  version               Int          @unique
+  sellerFeeBps          Int          @default(50)
+  withholdingBps        Int          @default(0)
+  withdrawalFeeUnits    BigInt       @default(1000000)
+  minDepositUnits       BigInt       @default(5000000)
+  requiredConfirmations Int          @default(19)
+  enabledNetwork        String       @default("TRON_TRC20")
+  tokenContract         String       @default("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")
+  enabledPaymentMethods String[]     @default(["UPI", "IMPS", "NEFT"])
+  tradingPaused         Boolean      @default(false)
+  withdrawalsPaused     Boolean      @default(false)
+  sandboxMode           Boolean      @default(true)
+  liveTradingEnabled    Boolean      @default(false)
+  taxConfigApproved     Boolean      @default(true)
+  launchChecklistJson   Json
+  status                ConfigStatus @default(ACTIVE)
+  proposedById          String?
+  approvedById          String?
+  effectiveAt           DateTime     @default(now())
+  createdAt             DateTime     @default(now())
+
+  proposedBy User? @relation("ConfigProposer", fields: [proposedById], references: [id])
+  approvedBy User? @relation("ConfigApprover", fields: [approvedById], references: [id])
+}
+
+model RiskHold {
+  id           String        @id @default(cuid())
+  userId       String
+  scope        RiskHoldScope
+  reasonCode   String
+  notes        String
+  status       String        @default("ACTIVE")
+  reviewDate   DateTime
+  createdById  String
+  liftedById   String?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  user      User  @relation("UserRiskHolds", fields: [userId], references: [id], onDelete: Cascade)
+  createdBy User  @relation("CreatedRiskHolds", fields: [createdById], references: [id])
+  liftedBy  User? @relation("LiftedRiskHolds", fields: [liftedById], references: [id])
+
+  @@index([userId, status])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String
+  actorRole  String
+  action     String
+  targetType String
+  targetId   String
+  reason     String?
+  requestId  String
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([targetType, targetId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  title     String
+  body      String
+  deepLink  String
+  category  String
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt, createdAt])
+}
+
+model TreasuryException {
+  id           String                  @id @default(cuid())
+  kind         String
+  reference    String                  @unique
+  asset        String                  @default("USDT")
+  amountUnits  BigInt
+  status       TreasuryExceptionStatus @default(OPEN)
+  notes        String?
+  resolvedById String?
+  createdAt    DateTime                @default(now())
+  updatedAt    DateTime                @updatedAt
+
+  resolvedBy User? @relation(fields: [resolvedById], references: [id])
+}

@@ -1,0 +1,56 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  font-size: 16px;
+  line-height: 1.5;
+  background-color: #090b0e;
+  color: #f1f5f9;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.bg-hero-grid {
+  background-color: #090b0e;
+  background-image:
+    radial-gradient(circle at 80% 10%, rgba(16, 185, 129, 0.09) 0%, transparent 45%),
+    radial-gradient(circle at 15% 90%, rgba(16, 185, 129, 0.05) 0%, transparent 40%),
+    linear-gradient(180deg, #0b0e13 0%, #090b0e 100%);
+}
+
+.bg-ops-navy-hero {
+  background-color: #070a12;
+  background-image:
+    radial-gradient(circle at 82% 12%, rgba(99, 102, 241, 0.08) 0%, transparent 42%),
+    radial-gradient(circle at 15% 88%, rgba(16, 185, 129, 0.06) 0%, transparent 40%),
+    linear-gradient(180deg, #070a12 0%, #0a0f1c 100%);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #10b981;
+  outline-offset: 2px;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+
+  html,
+  body {
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+  }
+}

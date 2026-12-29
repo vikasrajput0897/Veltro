@@ -1,0 +1,76 @@
+services:
+  # Single Unified Full-Stack Veltro Service (Next.js UI + /v1 Express API + Embedded Worker)
+  - type: web
+    name: veltro
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /v1/health
+    envVars:
+      # Core unified server & production safety flags
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+      - key: SERVE_FRONTEND
+        value: "true"
+      - key: NEXT_PUBLIC_APP_NAME
+        value: Veltro
+      - key: NEXT_PUBLIC_API_URL
+        value: /
+      - key: COOKIE_SAME_SITE
+        value: lax
+      - key: SANDBOX_MODE
+        value: "true"
+      - key: AUTO_SEED_SANDBOX
+        value: "true"
+      - key: ENABLE_INLINE_OUTBOX_DISPATCH
+        value: "true"
+      - key: RUN_EMBEDDED_WORKER
+        value: "true"
+
+      # Supabase PostgreSQL Pooler URLs (paste values from local root .env Section 2)
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+
+      # Field & Evidence Encryption (paste DATA_ENCRYPTION_KEY from .env if reusing seeded Supabase DB)
+      - key: DATA_ENCRYPTION_KEY
+        sync: false
+
+      # JWT & Webhook HMAC secrets (auto-generated safely per Render deploy)
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: JWT_STAFF_SECRET
+        generateValue: true
+      - key: JWT_STAFF_REFRESH_SECRET
+        generateValue: true
+      - key: KYC_WEBHOOK_SECRET
+        generateValue: true
+      - key: CUSTODY_WEBHOOK_SECRET
+        generateValue: true
+
+      # Sandbox / Testnet Provider Defaults + TRON API Keys (paste from local .env Section 6)
+      - key: KYC_PROVIDER
+        value: sandbox
+      - key: BANK_VERIFY_PROVIDER
+        value: sandbox
+      - key: CUSTODY_PROVIDER
+        value: sandbox
+      - key: TRON_NETWORK
+        value: nile
+      - key: TRONGRID_API_URL
+        value: https://nile.trongrid.io
+      - key: TRONGRID_API_KEY
+        sync: false
+      - key: CRYPTOAPIS_BASE_URL
+        value: https://rest.cryptoapis.io
+      - key: CRYPTOAPIS_API_KEY
+        sync: false
+      - key: KYT_PROVIDER
+        value: sandbox
+      - key: EVIDENCE_STORAGE_PROVIDER
+        value: postgres
