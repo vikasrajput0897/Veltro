@@ -62,7 +62,7 @@ export default function AccountPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [kycRef, setKycRef] = useState<string | null>(null);
-  const [kycProvider, setKycProvider] = useState<string>('SANDBOX_KYC');
+  const [kycProvider, setKycProvider] = useState<string>('');
   const [kycSessionUrl, setKycSessionUrl] = useState<string | null>(null);
 
   const [rpdType, setRpdType] = useState<'UPI' | 'IMPS' | 'NEFT'>('UPI');
@@ -151,27 +151,6 @@ export default function AccountPage() {
     onError: (e) => setErrMsg(e instanceof Error ? e.message : 'Reverse Penny Drop init failed'),
   });
 
-  const simRpdMutation = useMutation({
-    mutationFn: (verificationId: string) =>
-      apiFetch<{ status: string; name_match_score?: number }>('/v1/mock/bank-verify', {
-        method: 'POST',
-        body: JSON.stringify({
-          verification_id: verificationId,
-          registered_name: rpdName.trim() || meData?.user.display_name,
-          outcome: 'VERIFIED',
-        }),
-      }),
-    onSuccess: (res) => {
-      setNotice(
-        `Reverse Penny Drop completed (${res.status}${res.name_match_score !== undefined ? ` · Name match ${res.name_match_score}%` : ''}).`
-      );
-      setRpdSession(null);
-      setRpdName('');
-      reloadMe();
-    },
-    onError: (e) => setErrMsg(e instanceof Error ? e.message : 'Bank verification mock failed'),
-  });
-
   useEffect(() => {
     if (!rpdSession || rpdSession.status !== 'PENDING') return;
     const timer = setInterval(async () => {
@@ -188,20 +167,6 @@ export default function AccountPage() {
     }, 3000);
     return () => clearInterval(timer);
   }, [rpdSession, reloadMe]);
-
-  const simKycMutation = useMutation({
-    mutationFn: (decision: 'APPROVED' | 'ACTION_REQUIRED') =>
-      apiFetch('/v1/kyc/simulate-approval', {
-        method: 'POST',
-        body: JSON.stringify({ provider_ref: kycRef, decision }),
-      }),
-    onSuccess: (_res, decision) => {
-      setNotice(`KYC decision recorded: ${decision}`);
-      void kycQuery.refetch();
-      reloadMe();
-    },
-    onError: (e) => setErrMsg(e instanceof Error ? e.message : 'KYC simulation failed'),
-  });
 
   function buildFormattedAccountDetails(): string | null {
     if (methodType === 'UPI') {
@@ -470,24 +435,6 @@ export default function AccountPage() {
                   <RefreshCw className="h-4 w-4" />
                   Refresh Status
                 </button>
-                {kycProvider === 'SANDBOX_KYC' && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => simKycMutation.mutate('APPROVED')}
-                      className="min-h-[44px] rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950"
-                    >
-                      Simulate Approved ({kycRef})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => simKycMutation.mutate('ACTION_REQUIRED')}
-                      className="min-h-[44px] rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 text-sm font-medium text-amber-300"
-                    >
-                      Simulate Action Required
-                    </button>
-                  </>
-                )}
               </>
             )}
           </div>
@@ -595,15 +542,6 @@ export default function AccountPage() {
                       >
                         Open UPI App (₹1)
                       </a>
-                    )}
-                    {rpdSession.provider === 'SANDBOX_RPD' && rpdSession.status === 'PENDING' && (
-                      <button
-                        type="button"
-                        onClick={() => simRpdMutation.mutate(rpdSession.verification_id)}
-                        className="min-h-[44px] rounded-xl bg-emerald-500 px-4 text-xs font-semibold text-slate-950"
-                      >
-                        Simulate ₹1 QR Paid (Sandbox Webhook)
-                      </button>
                     )}
                   </div>
                 </div>

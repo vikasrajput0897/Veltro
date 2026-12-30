@@ -110,9 +110,6 @@ function WalletContent() {
   const [txHashInput, setTxHashInput] = useState('');
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
   const [verifyErr, setVerifyErr] = useState<string | null>(null);
-  const [simAmt, setSimAmt] = useState('100.00');
-  const [simMode, setSimMode] = useState<'CONFIRMED' | 'PENDING' | 'WRONG_ASSET' | 'REORG'>('CONFIRMED');
-  const [simNotice, setSimNotice] = useState<string | null>(null);
   const [wdAddress, setWdAddress] = useState('');
   const [wdUnits, setWdUnits] = useState('25.00');
   const [wdChallengeOpen, setWdChallengeOpen] = useState(false);
@@ -167,21 +164,6 @@ function WalletContent() {
       setVerifyNotice(null);
       setVerifyErr(e instanceof Error ? e.message : 'Verification failed');
     },
-  });
-
-  const simDepMutation = useMutation({
-    mutationFn: () =>
-      apiFetch<{ status: string; supportRef?: string }>('/v1/wallet/simulate-deposit', {
-        method: 'POST',
-        idempotencyKey: newIdempotencyKey('dep'),
-        body: JSON.stringify({ amount_usdt: simAmt, mode: simMode }),
-      }),
-    onSuccess: (res) => {
-      setSimNotice(`Deposit processed: ${res.status}${res.supportRef ? ` (Support Ref: ${res.supportRef})` : ''}`);
-      void queryClient.invalidateQueries({ queryKey: ['wallet'] });
-      reloadMe();
-    },
-    onError: (e) => setSimNotice(e instanceof Error ? e.message : 'Simulation failed'),
   });
 
   const withdrawMutation = useMutation({
@@ -426,39 +408,6 @@ function WalletContent() {
                     </div>
                     {verifyNotice && <div className="text-xs font-semibold text-[#0ECB81]">{verifyNotice}</div>}
                     {verifyErr && <div className="text-xs font-medium text-rose-300">{verifyErr}</div>}
-                  </div>
-
-                  <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] p-4">
-                    <div className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
-                      Sandbox Deposit Simulator
-                    </div>
-                    <div className="grid gap-2 sm:grid-cols-3">
-                      <input
-                        type="text"
-                        value={simAmt}
-                        onChange={(e) => setSimAmt(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-brand-border bg-brand-elevated px-3 font-mono text-sm text-slate-100"
-                      />
-                      <select
-                        value={simMode}
-                        onChange={(e) => setSimMode(e.target.value as typeof simMode)}
-                        className="min-h-[44px] rounded-xl border border-brand-border bg-brand-elevated px-2 text-sm text-slate-100"
-                      >
-                        <option value="CONFIRMED">Confirmed (19 conf)</option>
-                        <option value="PENDING">Pending (3 conf)</option>
-                        <option value="WRONG_ASSET">Wrong Asset</option>
-                        <option value="REORG">Chain Reorg</option>
-                      </select>
-                      <button
-                        type="button"
-                        disabled={simDepMutation.isPending || staleOrOffline}
-                        onClick={() => simDepMutation.mutate()}
-                        className="min-h-[44px] rounded-xl bg-emerald-500 px-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
-                      >
-                        Simulate
-                      </button>
-                    </div>
-                    {simNotice && <div className="text-xs font-medium text-slate-200">{simNotice}</div>}
                   </div>
                 </div>
               </div>

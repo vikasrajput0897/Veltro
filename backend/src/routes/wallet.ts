@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../db/prisma.js';
@@ -266,61 +265,6 @@ walletRouter.post(
       requestId,
     });
     res.json(result);
-  })
-);
-
-walletRouter.post(
-  '/wallet/simulate-deposit',
-  requireMember,
-  asyncHandler(async (req, res) => {
-    await assertDepositsAllowed();
-    if (!env.SANDBOX_MODE) throw new ApiError(403, 'SANDBOX_ONLY', 'Sandbox mode only');
-    const actor = (req as AuthedRequest).actor!;
-    const requestId = reqId(req);
-    const parsed = z
-      .object({
-        amount_usdt: z.string().regex(/^\d+(\.\d{1,6})?$/).default('100.00'),
-        mode: z.enum(['CONFIRMED', 'PENDING', 'WRONG_ASSET', 'REORG']).default('CONFIRMED'),
-        tx_hash: z.string().optional(),
-        event_index: z.number().int().min(0).default(0),
-        event_id: z.string().optional(),
-      })
-      .parse(req.body ?? {});
-
-    const idem = await executeIdempotent({
-      actorId: actor.userId,
-      operation: 'SIMULATE_DEPOSIT',
-      idempotencyKey: req.header('idempotency-key'),
-      requireKey: false,
-      requestBody: parsed,
-      handler: async () => {
-        const cfg = await getActivePlatformConfig();
-        const dep = await getOrInitDepositDetails(actor.userId, true);
-        const txHash = parsed.tx_hash?.trim() || crypto.randomBytes(32).toString('hex');
-        const eventId = parsed.event_id ?? `evt_dep_${crypto.randomUUID()}`;
-
-        const result = await ingestCustodyDepositEvent({
-          provider: 'SANDBOX_CUSTODY',
-          eventId,
-          chain: parsed.mode === 'WRONG_ASSET' ? 'ETH_ERC20' : cfg.enabledNetwork,
-          txHash,
-          eventIndex: parsed.event_index,
-          tokenContract:
-            parsed.mode === 'WRONG_ASSET'
-              ? '0xdAC17F958D2ee523a2206206994597C13D831ec7'
-              : cfg.tokenContract,
-          toAddress: dep.address!,
-          amountUsdt: parsed.amount_usdt,
-          confirmations: parsed.mode === 'CONFIRMED' ? cfg.requiredConfirmations : 3,
-          isReorg: parsed.mode === 'REORG',
-          screeningStatus: 'PASSED',
-          rawPayload: { eventId, txHash, mode: parsed.mode },
-          requestId,
-        });
-        return { status: 201, body: { ...result, tx_hash: txHash } };
-      },
-    });
-    return sendIdempotentJson(res, idem);
   })
 );
 

@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { env } from '../src/config/env.js';
 import { prisma } from '../src/db/prisma.js';
 import { processOutboxForPayloadRef } from '../src/modules/outbox.js';
+import { signHmacSha256 } from '../src/security/crypto.js';
 
 /**
  * Full Express HTTP + PostgreSQL Verification Checklist for Sell-Only Locked Bids + 0.50% Fee Flow.
@@ -425,15 +427,35 @@ describe('Sell-Only Locked Bid & Buy USDT Verification Checklist (HTTP + Postgre
       .expect(200);
   });
 
-  it('6. Replaying the same deposit callback 3x credits the balance exactly once', async () => {
+  it('6. Replaying the same signed custody deposit webhook 3x credits the balance exactly once', async () => {
+    const depAddrRes = await request(app)
+      .post('/v1/wallet/deposit-address')
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .expect(200);
     const txHash = crypto.randomBytes(32).toString('hex');
+    const cfg = await prisma.platformConfig.findFirstOrThrow({ where: { status: 'ACTIVE' } });
+    const ts = String(Math.floor(Date.now() / 1000));
+
     for (let i = 1; i <= 3; i++) {
+      const payload = JSON.stringify({
+        event_id: `evt_replay_${txHash}_${i}`,
+        provider: 'CUSTODY_WEBHOOK',
+        chain: cfg.enabledNetwork,
+        tx_hash: txHash,
+        event_index: 0,
+        token_contract: cfg.tokenContract,
+        to_address: depAddrRes.body.address,
+        amount_usdt: '10.00',
+        confirmations: cfg.requiredConfirmations,
+      });
+      const sig = signHmacSha256(env.CUSTODY_WEBHOOK_SECRET, `${ts}.${payload}`);
       await request(app)
-        .post('/v1/wallet/simulate-deposit')
-        .set('Authorization', `Bearer ${seller1Token}`)
-        .set('Idempotency-Key', `dep_replay_${txHash}_${i}`)
-        .send({ amount_usdt: '10.00', mode: 'CONFIRMED', tx_hash: txHash, event_index: 0 })
-        .expect(201);
+        .post('/v1/webhooks/custody')
+        .set('content-type', 'application/json')
+        .set('x-webhook-timestamp', ts)
+        .set('x-webhook-signature', sig)
+        .send(payload)
+        .expect(200);
     }
 
     const depositsForHash = await prisma.depositTransaction.findMany({ where: { txHash } });
@@ -449,14 +471,26 @@ describe('Sell-Only Locked Bid & Buy USDT Verification Checklist (HTTP + Postgre
     }
   });
 
-  it('7. RBAC, Reverse Penny Drop mock, bad TRON checksum, logins, forbidden terms, privacy, and balanced ledger', async () => {
+  it('7. RBAC, signed Reverse Penny Drop webhook, bad TRON checksum, logins, forbidden terms, privacy, and balanced ledger', async () => {
     // SUPPORT cannot access treasury
     await request(app)
       .get('/v1/ops/treasury')
       .set('Authorization', `Bearer ${supportToken}`)
       .expect(403);
 
-    // Reverse Penny Drop QR init + verify
+    // Sandbox simulator/mock endpoints are removed
+    await request(app)
+      .post('/v1/wallet/simulate-deposit')
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .send({ amount_usdt: '10.00' })
+      .expect(404);
+    await request(app)
+      .post('/v1/mock/bank-verify')
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .send({ verification_id: 'RPD-TEST' })
+      .expect(404);
+
+    // Reverse Penny Drop QR init + signed webhook verify
     const initRes = await request(app)
       .post('/v1/payment-methods/verify-init')
       .set('Authorization', `Bearer ${seller1Token}`)
@@ -464,14 +498,21 @@ describe('Sell-Only Locked Bid & Buy USDT Verification Checklist (HTTP + Postgre
       .expect(201);
     expect(initRes.body.verification_id).toMatch(/^RPD-/);
 
+    const ts = String(Math.floor(Date.now() / 1000));
+    const rpdPayload = JSON.stringify({
+      event_id: `evt_rpd_${initRes.body.verification_id}`,
+      verification_id: initRes.body.verification_id,
+      status: 'VERIFIED',
+      registered_name: 'Aarav Sharma',
+      upi: 'aarav.rpd@okhdfcbank',
+    });
+    const rpdSig = signHmacSha256(env.KYC_WEBHOOK_SECRET, `${ts}.${rpdPayload}`);
     const verifyRes = await request(app)
-      .post('/v1/mock/bank-verify')
-      .set('Authorization', `Bearer ${seller1Token}`)
-      .send({
-        verification_id: initRes.body.verification_id,
-        registered_name: 'Aarav Sharma',
-        upi: 'aarav.rpd@okhdfcbank',
-      })
+      .post('/v1/webhooks/bank-verification')
+      .set('content-type', 'application/json')
+      .set('x-webhook-timestamp', ts)
+      .set('x-webhook-signature', rpdSig)
+      .send(rpdPayload)
       .expect(200);
     expect(verifyRes.body.status).toBe('VERIFIED');
 

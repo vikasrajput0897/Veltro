@@ -314,7 +314,6 @@ function OrderDetailContent() {
           expected_version: order!.version,
           confirmed_settled_amount: chkAmount,
           confirmed_payer_match: chkPayer,
-          simulate_behavior: 'NORMAL',
         }),
       }),
     onSuccess: () => {

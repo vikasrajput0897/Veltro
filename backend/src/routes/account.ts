@@ -380,54 +380,6 @@ accountRouter.get(
 );
 
 accountRouter.post(
-  ['/kyc/simulate-approval', '/mock/kyc'],
-  requireMember,
-  asyncHandler(async (req, res) => {
-    if (!env.SANDBOX_MODE) throw new ApiError(403, 'SANDBOX_ONLY', 'Disabled in production');
-    const actor = (req as AuthedRequest).actor!;
-    const requestId = reqId(req);
-    const parsed = z
-      .object({
-        provider_ref: z.string(),
-        decision: z.enum(['APPROVED', 'ACTION_REQUIRED', 'RESTRICTED']).default('APPROVED'),
-        verified_legal_name: z.string().optional(),
-      })
-      .parse(req.body);
-
-    const check = await prisma.kycCheck.findUnique({ where: { providerRef: parsed.provider_ref } });
-    if (!check || check.userId !== actor.userId) {
-      throw new ApiError(404, 'CHECK_NOT_FOUND', 'KYC session not found');
-    }
-
-    await prisma.$transaction(async (tx) => {
-      await tx.kycCheck.update({
-        where: { id: check.id },
-        data: {
-          decision: parsed.decision,
-          verifiedLegalName: parsed.verified_legal_name ?? actor.displayName,
-          decidedAt: new Date(),
-        },
-      });
-      await tx.user.update({
-        where: { id: actor.userId },
-        data: { kycStatus: parsed.decision, tradingRestricted: parsed.decision === 'RESTRICTED' },
-      });
-      await recordAuditLog(tx, {
-        requestId,
-        actorRole: 'SANDBOX',
-        actorId: actor.userId,
-        action: 'KYC_SIMULATED',
-        targetType: 'KycCheck',
-        targetId: check.id,
-        metadata: { decision: parsed.decision },
-      });
-    });
-
-    res.json({ status: parsed.decision, provider_ref: parsed.provider_ref });
-  })
-);
-
-accountRouter.post(
   ['/callbacks/kyc', '/webhooks/kyc'],
   asyncHandler(async (req, res) => {
     const requestId = reqId(req);
@@ -707,52 +659,6 @@ accountRouter.get(
       payment_method_id: latest.paymentMethodId,
       expires_at: latest.expiresAt.toISOString(),
     });
-  })
-);
-
-accountRouter.post(
-  '/mock/bank-verify',
-  requireMember,
-  asyncHandler(async (req, res) => {
-    if (!env.SANDBOX_MODE) throw new ApiError(403, 'SANDBOX_ONLY', 'Sandbox mode only');
-    const actor = (req as AuthedRequest).actor!;
-    const requestId = reqId(req);
-    const parsed = z
-      .object({
-        verification_id: z.string().min(4),
-        registered_name: z.string().min(2).max(100).optional(),
-        upi: z.string().optional(),
-        bank_account: z.string().optional(),
-        ifsc: z.string().optional(),
-        outcome: z.enum(['VERIFIED', 'FAILED']).default('VERIFIED'),
-      })
-      .parse(req.body);
-
-    const session = await prisma.bankVerificationSession.findUnique({
-      where: { verificationId: parsed.verification_id },
-    });
-    if (!session || session.userId !== actor.userId) {
-      throw new ApiError(404, 'VERIFICATION_NOT_FOUND', 'Verification session not found');
-    }
-
-    const out = await applyBankVerificationResult({
-      provider: 'SANDBOX_RPD',
-      eventId: `mock_rpd_${session.verificationId}_${Date.now()}`,
-      verificationId: session.verificationId,
-      status: parsed.outcome,
-      registeredName: parsed.registered_name ?? session.requestedName,
-      upi:
-        parsed.upi ??
-        (session.methodType === 'UPI'
-          ? `${actor.displayName.toLowerCase().replace(/[^a-z0-9]/g, '.').replace(/\.+/g, '.')}@okaxis`
-          : undefined),
-      bankAccount: parsed.bank_account ?? '50100987654321',
-      ifsc: parsed.ifsc ?? 'HDFC0000240',
-      providerRefId: session.providerRefId ?? undefined,
-      rawPayload: parsed,
-      requestId,
-    });
-    res.json(out);
   })
 );
 
