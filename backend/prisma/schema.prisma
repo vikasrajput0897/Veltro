@@ -222,6 +222,7 @@ model User {
   buyerOrders         Order[]        @relation("BuyerOrders")
   sellerOrders        Order[]        @relation("SellerOrders")
   paymentClaims       PaymentClaim[]
+  paymentProofUploads PaymentProof[]
   orderMessages       OrderMessage[]
   openedDisputes      DisputeCase[]  @relation("OpenedDisputes")
   reviewedDisputes    DisputeCase[]  @relation("ReviewedDisputes")
@@ -446,6 +447,7 @@ model Order {
   sellerMethod PaymentMethod  @relation("SellerMethod", fields: [sellerMethodId], references: [id])
   buyerMethod  PaymentMethod  @relation("BuyerMethod", fields: [buyerMethodId], references: [id])
   paymentClaim PaymentClaim?
+  paymentProofs PaymentProof[]
   messages     OrderMessage[]
   disputes     DisputeCase[]
   journals     Journal[]
@@ -535,6 +537,27 @@ model EvidenceBlob {
   createdAt  DateTime @default(now())
 
   evidenceFile EvidenceFile @relation(fields: [objectKey], references: [objectKey], onDelete: Cascade)
+}
+
+model PaymentProof {
+  id               String            @id @default(cuid())
+  orderId          String
+  uploaderId       String
+  originalFilename String
+  objectKey        String            @unique
+  encryptionIv     String
+  encryptionTag    String
+  sha256           String
+  scanState        EvidenceScanState @default(PENDING_SCAN)
+  mimeType         String
+  sizeBytes        Int
+  ciphertext       Bytes
+  createdAt        DateTime          @default(now())
+
+  order    Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  uploader User  @relation(fields: [uploaderId], references: [id])
+
+  @@index([orderId, createdAt])
 }
 
 model OrderMessage {

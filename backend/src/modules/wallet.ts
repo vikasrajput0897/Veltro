@@ -447,8 +447,31 @@ export async function createWithdrawalService(params: {
   }
 
   const balances = await getUserUsdtBalances(prisma, params.userId);
-  if (balances.availableUnits < requestedUnits) {
-    throw new ApiError(422, 'INSUFFICIENT_BALANCE', `Need ${formatUsdt(requestedUnits, 2)} USDT, have ${formatUsdt(balances.availableUnits, 2)} USDT`);
+  const activeSellAds = await prisma.bid.findMany({
+    where: {
+      buyerId: params.userId,
+      side: 'SELL',
+      status: 'ACTIVE',
+      expiresAt: { gt: new Date() },
+      remainingUnits: { gt: 0n },
+    },
+    select: { remainingUnits: true },
+  });
+  let committedSellUnits = 0n;
+  for (const ad of activeSellAds) {
+    const adFee = (ad.remainingUnits * BigInt(cfg.sellerFeeBps) + 5_000n) / 10_000n;
+    committedSellUnits += ad.remainingUnits + adFee;
+  }
+  const withdrawableUnits =
+    balances.availableUnits > committedSellUnits ? balances.availableUnits - committedSellUnits : 0n;
+  if (withdrawableUnits < requestedUnits) {
+    throw new ApiError(
+      422,
+      committedSellUnits > 0n ? 'SELL_AD_COMMITMENT' : 'INSUFFICIENT_BALANCE',
+      committedSellUnits > 0n
+        ? `Only ${formatUsdt(withdrawableUnits, 2)} USDT is free to withdraw (${formatUsdt(committedSellUnits, 2)} USDT is backing your active Sell ads)`
+        : `Need ${formatUsdt(requestedUnits, 2)} USDT, have ${formatUsdt(balances.availableUnits, 2)} USDT`
+    );
   }
 
   const txResult = await prisma.$transaction(async (tx) => {

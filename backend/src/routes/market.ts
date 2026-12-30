@@ -12,6 +12,7 @@ import {
   parseInrToPaise,
   parseRateToScaled,
   parseUsdtToUnits,
+  TOKEN_QUOTE_STEP_UNITS,
 } from '../domain/money.js';
 import { getUserUsdtBalances } from '../domain/ledger.js';
 import { assertEligibleTrader, createQuoteService } from '../modules/orders.js';
@@ -20,6 +21,43 @@ import { recordAuditLog } from '../modules/audit.js';
 import { generateOpaqueRef } from '../security/crypto.js';
 
 export const marketRouter = Router();
+
+function computeMaxSellableUnits(availUnits: bigint, sellerFeeBps: number): bigint {
+  if (availUnits <= 0n) return 0n;
+  const denom = BigInt(10_000 + sellerFeeBps);
+  let qty = (((availUnits * 10_000n) / denom) / TOKEN_QUOTE_STEP_UNITS) * TOKEN_QUOTE_STEP_UNITS;
+  while (qty > 0n) {
+    const m = calculateQuoteAmounts({
+      quantityUnits: qty,
+      rateStr: '90.0000',
+      sellerFeeBps,
+      withholdingBps: 0,
+    });
+    if (m.requiredUnits <= availUnits) return qty;
+    qty = qty > TOKEN_QUOTE_STEP_UNITS ? qty - TOKEN_QUOTE_STEP_UNITS : 0n;
+  }
+  return 0n;
+}
+
+async function computeActiveSellCommittedUnits(userId: string, sellerFeeBps: number, excludeBidId?: string): Promise<bigint> {
+  const ads = await prisma.bid.findMany({
+    where: {
+      buyerId: userId,
+      side: 'SELL',
+      status: 'ACTIVE',
+      expiresAt: { gt: new Date() },
+      remainingUnits: { gt: 0n },
+      ...(excludeBidId ? { id: { not: excludeBidId } } : {}),
+    },
+    select: { remainingUnits: true },
+  });
+  let total = 0n;
+  for (const ad of ads) {
+    const fee = (ad.remainingUnits * BigInt(sellerFeeBps) + 5_000n) / 10_000n;
+    total += ad.remainingUnits + fee;
+  }
+  return total;
+}
 
 marketRouter.get(
   '/bids',
@@ -35,8 +73,8 @@ marketRouter.get(
     const cursor = req.query.cursor as string | undefined;
     const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 20) || 20));
 
-    if (asset !== 'USDT' || fiat !== 'INR' || side !== 'buy') {
-      throw new ApiError(422, 'UNSUPPORTED_MARKET', 'First release supports asset=USDT&fiat=INR&side=buy');
+    if (asset !== 'USDT' || fiat !== 'INR' || (side !== 'buy' && side !== 'sell')) {
+      throw new ApiError(422, 'UNSUPPORTED_MARKET', 'Supported market pairs: asset=USDT&fiat=INR&side=buy|sell');
     }
 
     if (mine) {
@@ -51,6 +89,7 @@ marketRouter.get(
         bids: myBids.map((b) => ({
           id: b.id,
           bid_id: b.publicBidId,
+          side: b.side,
           rate: b.rate.toString(),
           total_usdt: formatUsdt(b.totalUnits, 2),
           remaining_usdt: formatUsdt(b.remainingUnits, 2),
@@ -67,6 +106,7 @@ marketRouter.get(
       });
     }
 
+    const isSellSide = side === 'sell';
     const viewer = await resolveOptionalMember(req);
     const cfg = await getActivePlatformConfig();
     const now = new Date();
@@ -81,7 +121,7 @@ marketRouter.get(
     const where: Prisma.BidWhereInput = {
       asset: 'USDT',
       fiat: 'INR',
-      side: 'BUY',
+      side: isSellSide ? 'SELL' : 'BUY',
       status: 'ACTIVE',
       expiresAt: { gt: now },
       remainingUnits: { gt: 0n },
@@ -91,7 +131,7 @@ marketRouter.get(
         status: 'ACTIVE',
         kycStatus: 'APPROVED',
         tradingRestricted: false,
-        role: { in: ['BUYER', 'ADMIN'] },
+        ...(isSellSide ? {} : { role: { in: ['BUYER', 'ADMIN'] } }),
       },
     };
 
@@ -117,27 +157,41 @@ marketRouter.get(
       },
     });
 
+    const ownerIds = [...new Set(bids.map((b) => b.buyerId))];
     const since30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    const buyerIds = [...new Set(bids.map((b) => b.buyerId))];
-    const orderStats =
-      buyerIds.length > 0
-        ? await prisma.order.groupBy({
-            by: ['buyerId', 'state'],
+
+    const [orderStats, sellerAvailMap] = await Promise.all([
+      ownerIds.length > 0
+        ? prisma.order.groupBy({
+            by: [isSellSide ? 'sellerId' : 'buyerId', 'state'],
             where: {
-              buyerId: { in: buyerIds },
+              ...(isSellSide ? { sellerId: { in: ownerIds } } : { buyerId: { in: ownerIds } }),
               createdAt: { gte: since30d },
               state: { in: ['COMPLETED', 'CANCELLED', 'EXPIRED', 'DISPUTED', 'FAILED'] },
             },
             _count: { _all: true },
           })
-        : [];
+        : Promise.resolve([]),
+      isSellSide && ownerIds.length > 0
+        ? Promise.all(
+            ownerIds.map(async (uid) => {
+              const bal = await getUserUsdtBalances(prisma, uid);
+              return [uid, computeMaxSellableUnits(bal.availableUnits, cfg.sellerFeeBps)] as const;
+            })
+          ).then((entries) => new Map(entries))
+        : Promise.resolve(new Map<string, bigint>()),
+    ]);
 
-    const statsByBuyer = new Map<string, { completed: number; finalized: number }>();
+    const statsByOwner = new Map<string, { completed: number; finalized: number }>();
     for (const row of orderStats) {
-      const cur = statsByBuyer.get(row.buyerId) ?? { completed: 0, finalized: 0 };
+      const uid = isSellSide
+        ? (row as { sellerId?: string }).sellerId
+        : (row as { buyerId?: string }).buyerId;
+      if (!uid) continue;
+      const cur = statsByOwner.get(uid) ?? { completed: 0, finalized: 0 };
       cur.finalized += row._count._all;
       if (row.state === 'COMPLETED') cur.completed += row._count._all;
-      statsByBuyer.set(row.buyerId, cur);
+      statsByOwner.set(uid, cur);
     }
 
     const reqUsdt = amountUsdtParam?.trim() ? parseUsdtToUnits(amountUsdtParam) : null;
@@ -145,16 +199,20 @@ marketRouter.get(
 
     const enriched = bids
       .map((b) => {
+        const sellerMax = isSellSide ? (sellerAvailMap.get(b.buyerId) ?? 0n) : b.remainingUnits;
+        const effectiveCapacityUnits =
+          b.remainingUnits < sellerMax ? b.remainingUnits : sellerMax;
+
         const rateStr = b.rate.toString();
-        const stats = statsByBuyer.get(b.buyerId) ?? { completed: 0, finalized: 0 };
+        const stats = statsByOwner.get(b.buyerId) ?? { completed: 0, finalized: 0 };
         const completionPct =
           stats.finalized > 0 ? Math.round((stats.completed / stats.finalized) * 1000) / 10 : null;
         let estNetPaise = 0n;
         let computedQtyUnits = 0n;
-        let matchesQuery = true;
+        let matchesQuery = effectiveCapacityUnits > 0n;
         let requiredUnitsForViewer = 0n;
 
-        if (reqUsdt !== null) {
+        if (matchesQuery && reqUsdt !== null) {
           computedQtyUnits = reqUsdt;
           const m = calculateQuoteAmounts({
             quantityUnits: reqUsdt,
@@ -164,10 +222,10 @@ marketRouter.get(
           });
           estNetPaise = m.expectedPaise;
           requiredUnitsForViewer = m.requiredUnits;
-          if (reqUsdt > b.remainingUnits || m.grossPaise < b.minPaise || m.grossPaise > b.maxPaise) {
+          if (reqUsdt > effectiveCapacityUnits || m.grossPaise < b.minPaise || m.grossPaise > b.maxPaise) {
             matchesQuery = false;
           }
-        } else if (reqInr !== null) {
+        } else if (matchesQuery && reqInr !== null) {
           try {
             const floored = floorUsdtFromPaise(reqInr, rateStr);
             computedQtyUnits = floored.quantityUnits;
@@ -180,7 +238,7 @@ marketRouter.get(
             estNetPaise = m.expectedPaise;
             requiredUnitsForViewer = m.requiredUnits;
             if (
-              floored.quantityUnits > b.remainingUnits ||
+              floored.quantityUnits > effectiveCapacityUnits ||
               m.grossPaise < b.minPaise ||
               m.grossPaise > b.maxPaise
             ) {
@@ -189,7 +247,7 @@ marketRouter.get(
           } catch {
             matchesQuery = false;
           }
-        } else {
+        } else if (matchesQuery) {
           const m = calculateQuoteAmounts({
             quantityUnits: 100_000_000n,
             rateStr,
@@ -212,6 +270,7 @@ marketRouter.get(
             viewerEligible = false;
             ineligibleReason = `MISSING_${b.paymentMethodType}_METHOD`;
           } else if (
+            !isSellSide &&
             requiredUnitsForViewer > 0n &&
             viewerAvailUnits !== null &&
             viewerAvailUnits < requiredUnitsForViewer
@@ -223,9 +282,10 @@ marketRouter.get(
 
         return {
           bid: b,
+          effectiveCapacityUnits,
           stats,
           completionPct,
-          isNewBuyer: stats.finalized === 0,
+          isNewTrader: stats.finalized === 0,
           estNetPaise,
           computedQtyUnits,
           matchesQuery,
@@ -235,7 +295,14 @@ marketRouter.get(
       })
       .filter((x) => x.matchesQuery && (!eligibleOnly || x.viewerEligible))
       .sort((a, b) => {
-        if (b.estNetPaise !== a.estNetPaise) return b.estNetPaise > a.estNetPaise ? 1 : -1;
+        if (a.estNetPaise !== b.estNetPaise) {
+          if (isSellSide) {
+            // Buy USDT tab: lowest INR price per USDT first (best deal for buyers)
+            return a.estNetPaise < b.estNetPaise ? -1 : 1;
+          }
+          // Sell USDT tab: highest INR payout first (best deal for sellers)
+          return b.estNetPaise > a.estNetPaise ? 1 : -1;
+        }
         return (b.completionPct ?? -1) - (a.completionPct ?? -1);
       });
 
@@ -245,14 +312,18 @@ marketRouter.get(
       startIdx + limit < enriched.length && page.length > 0 ? page[page.length - 1].bid.id : null;
 
     res.json({
+      side: isSellSide ? 'sell' : 'buy',
       bids: page.map((item) => ({
         id: item.bid.id,
         bid_id: item.bid.publicBidId,
+        side: item.bid.side,
         version: item.bid.version,
+        advertiser_ref: item.bid.buyer.publicRef,
+        advertiser_name: item.bid.buyer.displayName,
         buyer_ref: item.bid.buyer.publicRef,
         buyer_name: item.bid.buyer.displayName,
         rate: item.bid.rate.toString(),
-        available_capacity: formatUsdt(item.bid.remainingUnits, 2),
+        available_capacity: formatUsdt(item.effectiveCapacityUnits, 2),
         min_inr: formatInrFromPaise(item.bid.minPaise),
         max_inr: formatInrFromPaise(item.bid.maxPaise),
         payment_method_type: item.bid.paymentMethodType,
@@ -260,7 +331,7 @@ marketRouter.get(
         completed_trades_30d: item.stats.completed,
         finalized_orders_30d: item.stats.finalized,
         completion_percentage: item.completionPct,
-        is_new_buyer: item.isNewBuyer,
+        is_new_buyer: item.isNewTrader,
         viewer_eligible: item.viewerEligible,
         ineligible_reason: item.ineligibleReason,
         estimated_net_inr: reqUsdt || reqInr ? formatInrFromPaise(item.estNetPaise) : null,
@@ -280,9 +351,9 @@ marketRouter.post(
   asyncHandler(async (req, res) => {
     const actor = (req as AuthedRequest).actor!;
     const requestId = reqId(req);
-    const buyerUser = await assertEligibleTrader(actor.userId, 'BUYER');
     const parsed = z
       .object({
+        side: z.enum(['BUY', 'SELL']).default('BUY'),
         rate: z.string().regex(/^\d+(\.\d{1,4})?$/),
         total_usdt: z.string().regex(/^\d+(\.\d{1,6})?$/),
         min_inr: z.string().regex(/^\d+(\.\d{1,2})?$/),
@@ -292,6 +363,10 @@ marketRouter.post(
         expires_in_hours: z.number().int().min(1).max(720).default(168),
       })
       .parse(req.body);
+
+    const isSellAd = parsed.side === 'SELL';
+    const adOwner = await assertEligibleTrader(actor.userId, isSellAd ? 'SELLER' : 'BUYER');
+    const cfg = await getActivePlatformConfig();
 
     parseRateToScaled(parsed.rate);
     const totalUnits = parseUsdtToUnits(parsed.total_usdt);
@@ -303,53 +378,76 @@ marketRouter.post(
     if (!method || method.ownerId !== actor.userId || method.status !== 'ACTIVE') {
       throw new ApiError(422, 'INVALID_PAYMENT_METHOD', 'Active payment method required');
     }
-    if (!buyerUser.permittedMethods.includes(method.methodType)) {
-      throw new ApiError(422, 'METHOD_NOT_PERMITTED', `${method.methodType} is not permitted for your buyer profile`);
-    }
 
-    const totalMath = calculateQuoteAmounts({
-      quantityUnits: totalUnits,
-      rateStr: parsed.rate,
-      sellerFeeBps: 0,
-      withholdingBps: 0,
-    });
+    if (isSellAd) {
+      const adMath = calculateQuoteAmounts({
+        quantityUnits: totalUnits,
+        rateStr: parsed.rate,
+        sellerFeeBps: cfg.sellerFeeBps,
+        withholdingBps: cfg.withholdingBps,
+      });
+      const [balances, committed] = await Promise.all([
+        getUserUsdtBalances(prisma, actor.userId),
+        computeActiveSellCommittedUnits(actor.userId, cfg.sellerFeeBps),
+      ]);
+      const freeUnits = balances.availableUnits > committed ? balances.availableUnits - committed : 0n;
+      if (freeUnits < adMath.requiredUnits) {
+        throw new ApiError(
+          422,
+          'INSUFFICIENT_BALANCE',
+          `Need ${formatUsdt(adMath.requiredUnits, 2)} USDT (incl. escrow fee) free in wallet; currently ${formatUsdt(freeUnits, 2)} USDT available`
+        );
+      }
+    } else {
+      if (!adOwner.permittedMethods.includes(method.methodType)) {
+        throw new ApiError(422, 'METHOD_NOT_PERMITTED', `${method.methodType} is not permitted for your buyer profile`);
+      }
 
-    const startOfDay = new Date();
-    startOfDay.setUTCHours(0, 0, 0, 0);
-    const [todayOrders, activeBids] = await Promise.all([
-      prisma.order.findMany({
-        where: {
-          buyerId: actor.userId,
-          createdAt: { gte: startOfDay },
-          state: { notIn: ['CANCELLED', 'EXPIRED', 'FAILED'] },
-        },
-        select: { grossPaise: true },
-      }),
-      prisma.bid.findMany({
-        where: { buyerId: actor.userId, status: 'ACTIVE', expiresAt: { gt: new Date() } },
-        select: { remainingUnits: true, rate: true },
-      }),
-    ]);
-    const usedTodayPaise = todayOrders.reduce((acc, o) => acc + o.grossPaise, 0n);
-    const openBidsPaise = activeBids.reduce(
-      (acc, b) =>
-        acc +
-        calculateQuoteAmounts({
-          quantityUnits: b.remainingUnits,
-          rateStr: b.rate.toString(),
-          sellerFeeBps: 0,
-          withholdingBps: 0,
-        }).grossPaise,
-      0n
-    );
-    if (usedTodayPaise + openBidsPaise + totalMath.grossPaise > buyerUser.dailyExposurePaise) {
-      throw new ApiError(422, 'EXPOSURE_LIMIT_EXCEEDED', 'Bid value exceeds remaining daily exposure limit');
+      const totalMath = calculateQuoteAmounts({
+        quantityUnits: totalUnits,
+        rateStr: parsed.rate,
+        sellerFeeBps: 0,
+        withholdingBps: 0,
+      });
+
+      const startOfDay = new Date();
+      startOfDay.setUTCHours(0, 0, 0, 0);
+      const [todayOrders, activeBids] = await Promise.all([
+        prisma.order.findMany({
+          where: {
+            buyerId: actor.userId,
+            createdAt: { gte: startOfDay },
+            state: { notIn: ['CANCELLED', 'EXPIRED', 'FAILED'] },
+          },
+          select: { grossPaise: true },
+        }),
+        prisma.bid.findMany({
+          where: { buyerId: actor.userId, side: 'BUY', status: 'ACTIVE', expiresAt: { gt: new Date() } },
+          select: { remainingUnits: true, rate: true },
+        }),
+      ]);
+      const usedTodayPaise = todayOrders.reduce((acc, o) => acc + o.grossPaise, 0n);
+      const openBidsPaise = activeBids.reduce(
+        (acc, b) =>
+          acc +
+          calculateQuoteAmounts({
+            quantityUnits: b.remainingUnits,
+            rateStr: b.rate.toString(),
+            sellerFeeBps: 0,
+            withholdingBps: 0,
+          }).grossPaise,
+        0n
+      );
+      if (usedTodayPaise + openBidsPaise + totalMath.grossPaise > adOwner.dailyExposurePaise) {
+        throw new ApiError(422, 'EXPOSURE_LIMIT_EXCEEDED', 'Bid value exceeds remaining daily exposure limit');
+      }
     }
 
     const bid = await prisma.bid.create({
       data: {
-        publicBidId: generateOpaqueRef('BID', 5),
+        publicBidId: generateOpaqueRef(isSellAd ? 'SELL' : 'BID', 5),
         buyerId: actor.userId,
+        side: parsed.side,
         rate: parsed.rate,
         totalUnits,
         remainingUnits: totalUnits,
@@ -366,7 +464,7 @@ marketRouter.post(
       requestId,
       actorRole: actor.role,
       actorId: actor.userId,
-      action: 'BID_CREATED',
+      action: isSellAd ? 'SELL_AD_CREATED' : 'BID_CREATED',
       targetType: 'Bid',
       targetId: bid.id,
     });
@@ -374,6 +472,7 @@ marketRouter.post(
     res.status(201).json({
       id: bid.id,
       bid_id: bid.publicBidId,
+      side: bid.side,
       version: bid.version,
       status: bid.status,
       rate: bid.rate.toString(),
@@ -403,17 +502,35 @@ marketRouter.patch(
     const existing = await prisma.bid.findFirst({
       where: { OR: [{ id: String(req.params.id) }, { publicBidId: String(req.params.id) }] },
     });
-    if (!existing) throw new ApiError(404, 'BID_NOT_FOUND', 'Bid not found');
-    if (existing.buyerId !== actor.userId) throw new ApiError(403, 'FORBIDDEN', 'Not bid owner');
-    if (existing.status === 'CLOSED') throw new ApiError(409, 'BID_CLOSED', 'Bid is closed');
+    if (!existing) throw new ApiError(404, 'BID_NOT_FOUND', 'Offer not found');
+    if (existing.buyerId !== actor.userId) throw new ApiError(403, 'FORBIDDEN', 'Not offer owner');
+    if (existing.status === 'CLOSED') throw new ApiError(409, 'BID_CLOSED', 'Offer is closed');
     if (existing.version !== parsed.expected_version) {
-      throw new ApiError(409, 'STATE_CHANGED', 'Bid version mismatch');
+      throw new ApiError(409, 'STATE_CHANGED', 'Offer version mismatch');
     }
 
     if (parsed.rate) parseRateToScaled(parsed.rate);
     const nextMin = parsed.min_inr ? parseInrToPaise(parsed.min_inr) : existing.minPaise;
     const nextMax = parsed.max_inr ? parseInrToPaise(parsed.max_inr) : existing.maxPaise;
     if (nextMin > nextMax) throw new ApiError(422, 'INVERTED_LIMITS', 'min_inr > max_inr');
+
+    if (existing.side === 'SELL' && parsed.status === 'ACTIVE' && existing.status !== 'ACTIVE') {
+      const cfg = await getActivePlatformConfig();
+      const math = calculateQuoteAmounts({
+        quantityUnits: existing.remainingUnits,
+        rateStr: parsed.rate ?? existing.rate.toString(),
+        sellerFeeBps: cfg.sellerFeeBps,
+        withholdingBps: cfg.withholdingBps,
+      });
+      const [balances, committed] = await Promise.all([
+        getUserUsdtBalances(prisma, actor.userId),
+        computeActiveSellCommittedUnits(actor.userId, cfg.sellerFeeBps, existing.id),
+      ]);
+      const freeUnits = balances.availableUnits > committed ? balances.availableUnits - committed : 0n;
+      if (freeUnits < math.requiredUnits) {
+        throw new ApiError(422, 'INSUFFICIENT_BALANCE', 'Insufficient free USDT balance to reactivate this Sell ad');
+      }
+    }
 
     const updated = await prisma.bid.updateMany({
       where: { id: existing.id, version: parsed.expected_version },
@@ -426,7 +543,7 @@ marketRouter.patch(
         version: { increment: 1 },
       },
     });
-    if (updated.count === 0) throw new ApiError(409, 'STATE_CHANGED', 'Concurrent bid update');
+    if (updated.count === 0) throw new ApiError(409, 'STATE_CHANGED', 'Concurrent offer update');
 
     const fresh = await prisma.bid.findUniqueOrThrow({ where: { id: existing.id } });
     await recordAuditLog(prisma, {
@@ -442,6 +559,7 @@ marketRouter.patch(
     res.json({
       id: fresh.id,
       bid_id: fresh.publicBidId,
+      side: fresh.side,
       status: fresh.status,
       rate: fresh.rate.toString(),
       version: fresh.version,
@@ -463,7 +581,7 @@ marketRouter.post(
       .parse(req.body);
 
     const quote = await createQuoteService({
-      sellerId: actor.userId,
+      actorUserId: actor.userId,
       bidId: parsed.bid_id,
       quantity: parsed.quantity,
       inrAmount: parsed.inr_amount,

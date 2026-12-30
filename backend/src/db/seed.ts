@@ -40,9 +40,13 @@ export async function seedDatabase(prisma: PrismaClient) {
     update: {
       email: 'user@user.com',
       passwordHash: simpleUserPw,
+      role: 'BUYER',
       kycStatus: 'APPROVED',
       status: 'ACTIVE',
       totpEnabled: true,
+      dailyExposurePaise: 500_000_00n,
+      maxOpenOrders: 5,
+      permittedMethods: ['UPI', 'IMPS', 'NEFT'],
     },
     create: {
       publicRef: 'USR-DEMO1',
@@ -51,13 +55,16 @@ export async function seedDatabase(prisma: PrismaClient) {
       phoneVerified: true,
       passwordHash: simpleUserPw,
       displayName: 'Demo User',
-      role: 'MEMBER',
+      role: 'BUYER',
       kycStatus: 'APPROVED',
       status: 'ACTIVE',
       riskTier: 'LOW',
       totpSecretEnc: encryptString(generateTotpSecret()),
       totpEnabled: true,
       passkeyRegistered: true,
+      dailyExposurePaise: 500_000_00n,
+      maxOpenOrders: 5,
+      permittedMethods: ['UPI', 'IMPS', 'NEFT'],
       consentVersion: '2026-12-v1',
     },
   });
@@ -188,6 +195,26 @@ export async function seedDatabase(prisma: PrismaClient) {
     },
   });
 
+  const merchant1 = await prisma.user.upsert({
+    where: { phone: '+919876543215' },
+    update: {},
+    create: {
+      publicRef: 'USR-MERCHANT1',
+      phone: '+919876543215',
+      phoneVerified: true,
+      passwordHash: memberPw,
+      displayName: 'Riya Kapoor',
+      role: 'MEMBER',
+      kycStatus: 'APPROVED',
+      status: 'ACTIVE',
+      riskTier: 'LOW',
+      totpSecretEnc: encryptString(generateTotpSecret()),
+      totpEnabled: true,
+      passkeyRegistered: true,
+      consentVersion: '2026-12-v1',
+    },
+  });
+
   const staffList = [
     { ref: 'STF-SUP-01', phone: '+919000000001', email: 'support@veltro.exchange', name: 'Ananya (Support)', role: 'SUPPORT' as const },
     { ref: 'STF-CMP-01', phone: '+919000000002', email: 'compliance@veltro.exchange', name: 'Karan (Compliance)', role: 'COMPLIANCE' as const },
@@ -215,7 +242,7 @@ export async function seedDatabase(prisma: PrismaClient) {
     });
   }
 
-  for (const u of [demoUser, seller1, buyer1, seller2, buyer2]) {
+  for (const u of [demoUser, seller1, buyer1, seller2, buyer2, merchant1]) {
     const ref = `KYC-${u.publicRef}`;
     await prisma.kycCheck.upsert({
       where: { providerRef: ref },
@@ -256,7 +283,7 @@ export async function seedDatabase(prisma: PrismaClient) {
     },
   });
 
-  await prisma.paymentMethod.upsert({
+  const seller1Upi = await prisma.paymentMethod.upsert({
     where: { providerToken: 'PM-SELLER1-UPI' },
     update: {},
     create: {
@@ -266,6 +293,38 @@ export async function seedDatabase(prisma: PrismaClient) {
       maskedAccount: maskBankIdentifier('aarav.sharma@okicici', 'UPI'),
       accountDetailsEnc: encryptString('aarav.sharma@okicici'),
       providerToken: 'PM-SELLER1-UPI',
+      nameMatchScore: 100,
+      version: 1,
+      status: 'ACTIVE',
+    },
+  });
+
+  const merchant1Upi = await prisma.paymentMethod.upsert({
+    where: { providerToken: 'PM-MERCHANT1-UPI' },
+    update: {},
+    create: {
+      ownerId: merchant1.id,
+      methodType: 'UPI',
+      beneficiaryName: 'Riya Kapoor',
+      maskedAccount: maskBankIdentifier('riya.kapoor@okaxis', 'UPI'),
+      accountDetailsEnc: encryptString('riya.kapoor@okaxis'),
+      providerToken: 'PM-MERCHANT1-UPI',
+      nameMatchScore: 100,
+      version: 1,
+      status: 'ACTIVE',
+    },
+  });
+
+  const merchant1Imps = await prisma.paymentMethod.upsert({
+    where: { providerToken: 'PM-MERCHANT1-IMPS' },
+    update: {},
+    create: {
+      ownerId: merchant1.id,
+      methodType: 'IMPS',
+      beneficiaryName: 'Riya Kapoor',
+      maskedAccount: 'SBIN ****3310',
+      accountDetailsEnc: encryptString('SBIN0001122 / 204910383310'),
+      providerToken: 'PM-MERCHANT1-IMPS',
       nameMatchScore: 100,
       version: 1,
       status: 'ACTIVE',
@@ -352,7 +411,7 @@ export async function seedDatabase(prisma: PrismaClient) {
     },
   });
 
-  for (const u of [demoUser, seller1, seller2, buyer1, buyer2]) {
+  for (const u of [demoUser, seller1, seller2, buyer1, buyer2, merchant1]) {
     await prisma.depositAddress.upsert({
       where: { userId_network: { userId: u.id, network: 'TRON_TRC20' } },
       update: {},
@@ -384,6 +443,12 @@ export async function seedDatabase(prisma: PrismaClient) {
       description: 'Seed simulated TRC-20 deposit for Meera Patel (100.49 USDT)',
       userId: seller2.id,
       units: 100_490_000n,
+    },
+    {
+      operationKey: 'seed-deposit-merchant1',
+      description: 'Seed simulated TRC-20 deposit for Riya Kapoor (1500.00 USDT)',
+      userId: merchant1.id,
+      units: 1_500_000_000n,
     },
   ];
 
@@ -451,6 +516,7 @@ export async function seedDatabase(prisma: PrismaClient) {
     create: {
       publicBidId: 'BID-VIKRAM-8950-UPI',
       buyerId: buyer2.id,
+      side: 'BUY',
       rate: '89.5000',
       totalUnits: 500_000_000n,
       remainingUnits: 500_000_000n,
@@ -459,6 +525,67 @@ export async function seedDatabase(prisma: PrismaClient) {
       paymentMethodId: buyer2Upi.id,
       paymentMethodType: 'UPI',
       paymentWindowMin: 15,
+      status: 'ACTIVE',
+      expiresAt: nextMonth,
+    },
+  });
+
+  // Binance P2P Seller Listings (side = SELL) so buyers can buy USDT directly
+  await prisma.bid.upsert({
+    where: { publicBidId: 'SELL-RIYA-9035-UPI' },
+    update: {},
+    create: {
+      publicBidId: 'SELL-RIYA-9035-UPI',
+      buyerId: merchant1.id,
+      side: 'SELL',
+      rate: '90.3500',
+      totalUnits: 800_000_000n,
+      remainingUnits: 800_000_000n,
+      minPaise: 100_000n,
+      maxPaise: 50_000_000n,
+      paymentMethodId: merchant1Upi.id,
+      paymentMethodType: 'UPI',
+      paymentWindowMin: 15,
+      status: 'ACTIVE',
+      expiresAt: nextMonth,
+    },
+  });
+
+  await prisma.bid.upsert({
+    where: { publicBidId: 'SELL-AARAV-9050-UPI' },
+    update: {},
+    create: {
+      publicBidId: 'SELL-AARAV-9050-UPI',
+      buyerId: seller1.id,
+      side: 'SELL',
+      rate: '90.5000',
+      totalUnits: 250_000_000n,
+      remainingUnits: 250_000_000n,
+      minPaise: 100_000n,
+      maxPaise: 25_000_000n,
+      paymentMethodId: seller1Upi.id,
+      paymentMethodType: 'UPI',
+      paymentWindowMin: 15,
+      status: 'ACTIVE',
+      expiresAt: nextMonth,
+    },
+  });
+
+  await prisma.bid.upsert({
+    where: { publicBidId: 'SELL-RIYA-9065-IMPS' },
+    update: {},
+    create: {
+      publicBidId: 'SELL-RIYA-9065-IMPS',
+      buyerId: merchant1.id,
+      side: 'SELL',
+      rate: '90.6500',
+      totalUnits: 600_000_000n,
+      remainingUnits: 600_000_000n,
+      minPaise: 500_000n,
+      maxPaise: 50_000_000n,
+      paymentMethodId: merchant1Imps.id,
+      paymentMethodType: 'IMPS',
+      paymentWindowMin: 20,
       status: 'ACTIVE',
       expiresAt: nextMonth,
     },

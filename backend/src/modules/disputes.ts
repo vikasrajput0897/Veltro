@@ -223,6 +223,124 @@ export async function downloadEvidenceService(params: {
   };
 }
 
+export async function uploadPaymentProofService(params: {
+  uploaderUserId: string;
+  orderId: string;
+  filename: string;
+  mimeType: string;
+  buffer: Buffer;
+  requestId: string;
+}) {
+  if (!ALLOWED_MIME_TYPES.has(params.mimeType)) {
+    throw new ApiError(422, 'UNSUPPORTED_FILE_TYPE', 'Only PDF, JPEG, and PNG payment proofs are allowed');
+  }
+  if (params.buffer.length === 0 || params.buffer.length > MAX_EVIDENCE_BYTES) {
+    throw new ApiError(422, 'INVALID_FILE_SIZE', 'Payment proof must be <= 10 MB');
+  }
+  if (!matchesMagicBytes(params.buffer, params.mimeType)) {
+    throw new ApiError(422, 'FILE_SIGNATURE_MISMATCH', 'File content does not match declared type');
+  }
+
+  const order = await prisma.order.findUnique({ where: { id: params.orderId } });
+  if (!order) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Order not found');
+  if (order.buyerId !== params.uploaderUserId) {
+    throw new ApiError(403, 'FORBIDDEN', 'Only the buyer can upload payment proof for this order');
+  }
+  if (!['AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'DISPUTED'].includes(order.state)) {
+    throw new ApiError(409, 'INVALID_STATE_FOR_PROOF', `Cannot upload payment proof in state ${order.state}`);
+  }
+
+  const scanState = await scanBufferWithClamAV(params.buffer);
+  const { ciphertext, ivHex, tagHex } = encryptBuffer(params.buffer);
+  const safeFilename = path.basename(params.filename).slice(0, 120);
+  const objectKey = `proof_${order.id}_${crypto.randomUUID()}.enc`;
+
+  const proof = await prisma.paymentProof.create({
+    data: {
+      orderId: order.id,
+      uploaderId: params.uploaderUserId,
+      originalFilename: safeFilename,
+      mimeType: params.mimeType,
+      sizeBytes: params.buffer.length,
+      sha256: sha256Hex(params.buffer),
+      objectKey,
+      encryptionIv: ivHex,
+      encryptionTag: tagHex,
+      scanState,
+      ciphertext: new Uint8Array(ciphertext),
+    },
+    select: {
+      id: true,
+      orderId: true,
+      originalFilename: true,
+      mimeType: true,
+      sizeBytes: true,
+      scanState: true,
+      createdAt: true,
+    },
+  });
+
+  await prisma.orderMessage.create({
+    data: {
+      orderId: order.id,
+      senderRole: 'SYSTEM',
+      body: `Buyer attached payment proof "${safeFilename}" (${scanState}). Evidence only—verify credit directly in your bank account.`,
+    },
+  });
+
+  await createNotification(prisma, {
+    userId: order.sellerId,
+    title: `Payment proof uploaded on ${order.publicOrderId}`,
+    body: `Buyer shared "${safeFilename}". Verify credit in your bank statement before releasing USDT.`,
+    deepLink: `/orders/${order.id}`,
+    category: 'ORDER',
+  });
+
+  await recordAuditLog(prisma, {
+    requestId: params.requestId,
+    actorRole: 'BUYER',
+    actorId: params.uploaderUserId,
+    action: 'PAYMENT_PROOF_UPLOADED',
+    targetType: 'PaymentProof',
+    targetId: proof.id,
+    metadata: { orderId: order.id, scanState, sizeBytes: params.buffer.length },
+  });
+
+  return proof;
+}
+
+export async function downloadPaymentProofService(params: {
+  orderId: string;
+  proofId: string;
+  actorId: string;
+  actorRole: string;
+}) {
+  const proof = await prisma.paymentProof.findFirst({
+    where: { id: params.proofId, orderId: params.orderId },
+    include: { order: { select: { buyerId: true, sellerId: true } } },
+  });
+  if (!proof) throw new ApiError(404, 'PROOF_NOT_FOUND', 'Payment proof not found');
+
+  const isStaff = ['SUPPORT', 'COMPLIANCE', 'TREASURY', 'ADMIN'].includes(params.actorRole);
+  if (isStaff) {
+    if (params.actorRole === 'SUPPORT') {
+      throw new ApiError(403, 'FORBIDDEN_ROLE', 'Support cannot access sensitive payment proof files');
+    }
+  } else if (proof.order.buyerId !== params.actorId && proof.order.sellerId !== params.actorId) {
+    throw new ApiError(403, 'FORBIDDEN', 'Unrelated members cannot fetch payment proofs');
+  }
+
+  if (proof.scanState === 'QUARANTINED') {
+    throw new ApiError(403, 'EVIDENCE_QUARANTINED', 'File failed security scan');
+  }
+
+  return {
+    filename: proof.originalFilename,
+    mimeType: proof.mimeType,
+    data: decryptBuffer(Buffer.from(proof.ciphertext), proof.encryptionIv, proof.encryptionTag),
+  };
+}
+
 export async function proposeCaseOutcomeService(params: {
   caseId: string;
   reviewerId: string;

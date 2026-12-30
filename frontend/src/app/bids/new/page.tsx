@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQuery } from '@tanstack/react-query';
+import { AlertCircle } from 'lucide-react';
 import { MemberShell, useMemberProfile } from '@/components/MemberShell';
 import { apiFetch, useOnlineStatus } from '@/lib/api-client';
 
@@ -18,15 +19,18 @@ interface BuyerLimitsPayload {
   };
 }
 
-export default function NewBidPage() {
+function NewBidFormContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { data: meData, error: meError, reload: reloadMe } = useMemberProfile({
     redirectToLoginOn401: true,
   });
   const online = useOnlineStatus();
   const staleOrOffline = !online || Boolean(meError);
 
-  const [rate, setRate] = useState('90.25');
+  const paramSide = (searchParams.get('side') ?? '').toUpperCase();
+  const [side, setSide] = useState<'SELL' | 'BUY'>(paramSide === 'BUY' ? 'BUY' : 'SELL');
+  const [rate, setRate] = useState(paramSide === 'BUY' ? '90.00' : '90.45');
   const [totalUsdt, setTotalUsdt] = useState('250');
   const [minInr, setMinInr] = useState('1000');
   const [maxInr, setMaxInr] = useState('50000');
@@ -53,6 +57,7 @@ export default function NewBidPage() {
       apiFetch('/v1/bids', {
         method: 'POST',
         body: JSON.stringify({
+          side,
           rate,
           total_usdt: totalUsdt,
           min_inr: minInr,
@@ -68,6 +73,9 @@ export default function NewBidPage() {
   const limits = limitsQuery.data?.buyer_profile;
   const estBidInr = Number(rate || '0') * Number(totalUsdt || '0');
   const remExposure = Number(limits?.remaining_exposure_inr ?? '0');
+  const availUsdt = Number(meData?.balances.available ?? '0');
+  const isSellAd = side === 'SELL';
+  const buyerBlocked = side === 'BUY' && limits && limits.approval_status !== 'APPROVED';
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -80,7 +88,16 @@ export default function NewBidPage() {
       setValidationErr('Minimum INR limit cannot exceed maximum INR limit.');
       return;
     }
-    if (limits && estBidInr > remExposure) {
+    if (!methodId) {
+      setValidationErr('Add and select an active bank/UPI payment method first.');
+      return;
+    }
+    if (isSellAd) {
+      if (Number(totalUsdt) > availUsdt) {
+        setValidationErr(`Total sell capacity (${totalUsdt} USDT) exceeds available wallet balance (${availUsdt.toFixed(2)} USDT).`);
+        return;
+      }
+    } else if (limits && estBidInr > remExposure) {
       setValidationErr(`Total bid value (₹${estBidInr.toFixed(2)}) exceeds remaining daily exposure (₹${limits.remaining_exposure_inr}).`);
       return;
     }
@@ -90,10 +107,12 @@ export default function NewBidPage() {
   return (
     <MemberShell meData={meData} meError={meError} onRetryMe={reloadMe}>
       <div className="mx-auto max-w-xl space-y-6">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-50">Post Buyer Bid</h1>
-            <p className="mt-0.5 text-sm text-brand-muted">Publish a fixed-rate INR buy offer.</p>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-50">Post P2P Ad</h1>
+            <p className="mt-0.5 text-sm text-brand-muted">
+              List USDT for buyers to purchase, or publish a fixed-rate INR buy bid.
+            </p>
           </div>
           <Link
             href="/account#buyer-bids"
@@ -103,7 +122,53 @@ export default function NewBidPage() {
           </Link>
         </div>
 
-        {limits && (
+        {/* Ad Side Switcher */}
+        <div className="grid grid-cols-2 gap-2 rounded-2xl border border-brand-border bg-brand-surface p-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setSide('SELL');
+              setValidationErr(null);
+            }}
+            className={`min-h-[44px] rounded-xl px-4 text-sm font-semibold transition ${
+              isSellAd
+                ? 'bg-emerald-500 text-slate-950'
+                : 'text-brand-muted hover:text-slate-100'
+            }`}
+          >
+            Sell USDT Ad (List Coins)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSide('BUY');
+              setValidationErr(null);
+            }}
+            className={`min-h-[44px] rounded-xl px-4 text-sm font-semibold transition ${
+              !isSellAd
+                ? 'bg-emerald-500 text-slate-950'
+                : 'text-brand-muted hover:text-slate-100'
+            }`}
+          >
+            Buy USDT Bid (Pay INR)
+          </button>
+        </div>
+
+        {isSellAd && meData && (
+          <div className="grid gap-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 p-4 text-sm sm:grid-cols-2">
+            <div>
+              Available Wallet USDT:{' '}
+              <strong className="font-mono tabular-nums text-emerald-300">
+                {meData.balances.available} USDT
+              </strong>
+            </div>
+            <div className="text-brand-muted">
+              Appears live under <strong className="text-slate-100">Buy USDT</strong> for verified buyers.
+            </div>
+          </div>
+        )}
+
+        {!isSellAd && limits && (
           <div className="grid gap-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 p-4 text-sm sm:grid-cols-2">
             <div>
               Remaining Daily Exposure:{' '}
@@ -121,6 +186,21 @@ export default function NewBidPage() {
           </div>
         )}
 
+        {buyerBlocked && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 p-4 text-sm text-amber-200">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-5 w-5 shrink-0 text-amber-400" />
+              <span>Buyer bid posting requires Compliance approval (any KYC member can still post Sell USDT ads or buy directly).</span>
+            </div>
+            <Link
+              href="/account#buyer-bids"
+              className="inline-flex min-h-[44px] items-center rounded-xl bg-amber-500 px-3.5 text-xs font-semibold text-slate-950"
+            >
+              Manage Access
+            </Link>
+          </div>
+        )}
+
         <form
           onSubmit={handleSubmit}
           className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-6"
@@ -128,7 +208,7 @@ export default function NewBidPage() {
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label htmlFor="bid-rate" className="block text-xs font-medium uppercase tracking-wider text-brand-muted">
-                INR per USDT Rate
+                Fixed Rate (INR / USDT)
               </label>
               <input
                 id="bid-rate"
@@ -182,7 +262,7 @@ export default function NewBidPage() {
 
           <div>
             <label htmlFor="bid-pm" className="block text-xs font-medium uppercase tracking-wider text-brand-muted">
-              Verified Payment Source
+              {isSellAd ? 'Receiving Bank / UPI Account' : 'Verified Payment Source'}
             </label>
             <select
               id="bid-pm"
@@ -235,19 +315,31 @@ export default function NewBidPage() {
 
           {(validationErr || createBidMutation.error) && (
             <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm font-medium text-rose-300">
-              {validationErr ?? (createBidMutation.error instanceof Error ? createBidMutation.error.message : 'Bid error')}
+              {validationErr ?? (createBidMutation.error instanceof Error ? createBidMutation.error.message : 'Offer error')}
             </div>
           )}
 
           <button
             type="submit"
-            disabled={createBidMutation.isPending || staleOrOffline}
+            disabled={createBidMutation.isPending || staleOrOffline || Boolean(buyerBlocked)}
             className="min-h-[48px] w-full rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
           >
-            {createBidMutation.isPending ? 'Publishing...' : 'Publish Buyer Bid'}
+            {createBidMutation.isPending
+              ? 'Publishing...'
+              : isSellAd
+                ? 'Publish Sell Ad'
+                : 'Publish Buy Bid'}
           </button>
         </form>
       </div>
     </MemberShell>
+  );
+}
+
+export default function NewBidPage() {
+  return (
+    <Suspense fallback={<div className="p-8 text-center text-brand-muted">Loading P2P ad editor...</div>}>
+      <NewBidFormContent />
+    </Suspense>
   );
 }

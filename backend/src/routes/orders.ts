@@ -14,7 +14,13 @@ import {
   serializeOrderForParticipant,
 } from '../modules/orders.js';
 import { processOutboxBatch, processOutboxForPayloadRef } from '../modules/outbox.js';
-import { openDisputeService, downloadEvidenceService, uploadEncryptedEvidenceService } from '../modules/disputes.js';
+import {
+  openDisputeService,
+  downloadEvidenceService,
+  downloadPaymentProofService,
+  uploadEncryptedEvidenceService,
+  uploadPaymentProofService,
+} from '../modules/disputes.js';
 import { createEvidencePresignedUrl } from '../modules/storage.js';
 import { buildOrderReceipt, formatUtcAndIst } from '../modules/receipts.js';
 import { formatInrFromPaise, formatUsdt } from '../domain/money.js';
@@ -131,7 +137,7 @@ ordersRouter.post(
       requestBody: parsed,
       handler: async () => {
         const order = await createOrderFromQuoteService({
-          sellerId: actor.userId,
+          actorUserId: actor.userId,
           quoteId: parsed.quote_id,
           requestId,
           simulateBehavior: parsed.simulate_behavior,
@@ -182,6 +188,10 @@ ordersRouter.get(
       include: {
         sellerMethod: true,
         paymentClaim: true,
+        paymentProofs: {
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, originalFilename: true, mimeType: true, sizeBytes: true, scanState: true, createdAt: true },
+        },
         buyer: { select: { publicRef: true, displayName: true } },
         seller: { select: { publicRef: true, displayName: true } },
         messages: { orderBy: { createdAt: 'asc' } },
@@ -206,6 +216,19 @@ ordersRouter.get(
       ...base,
       buyer: { public_ref: order.buyer.publicRef, verified_name: order.buyer.displayName },
       seller: { public_ref: order.seller.publicRef, verified_name: order.seller.displayName },
+      payment_proofs: order.paymentProofs.map((p) => {
+        const times = formatUtcAndIst(p.createdAt);
+        return {
+          id: p.id,
+          filename: p.originalFilename,
+          mime_type: p.mimeType,
+          size_bytes: p.sizeBytes,
+          scan_state: p.scanState,
+          created_at: p.createdAt.toISOString(),
+          created_utc: times.utc,
+          created_ist: times.ist,
+        };
+      }),
       messages: order.messages.map((m) => ({
         id: m.id,
         sender_role: m.senderRole,
@@ -506,6 +529,63 @@ ordersRouter.get(
       throw new ApiError(403, 'FORBIDDEN', 'Only order participants can view this receipt');
     }
     res.json({ receipt: buildOrderReceipt(order) });
+  })
+);
+
+ordersRouter.post(
+  '/orders/:id/payment-proof',
+  requireMember,
+  upload.single('file'),
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const requestId = reqId(req);
+    if (!req.file) throw new ApiError(422, 'FILE_REQUIRED', 'Payment proof file is required');
+    const target = await prisma.order.findFirst({
+      where: { OR: [{ id: String(req.params.id) }, { publicOrderId: String(req.params.id) }] },
+      select: { id: true },
+    });
+    if (!target) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Order not found');
+
+    const proof = await uploadPaymentProofService({
+      uploaderUserId: actor.userId,
+      orderId: target.id,
+      filename: req.file.originalname,
+      mimeType: req.file.mimetype,
+      buffer: req.file.buffer,
+      requestId,
+    });
+    res.status(201).json({
+      proof_id: proof.id,
+      order_id: proof.orderId,
+      filename: proof.originalFilename,
+      mime_type: proof.mimeType,
+      size_bytes: proof.sizeBytes,
+      scan_state: proof.scanState,
+    });
+  })
+);
+
+ordersRouter.get(
+  '/orders/:id/payment-proof/:proofId',
+  asyncHandler(async (req, res) => {
+    const actor = (await resolveOptionalMember(req)) ?? (await resolveOptionalStaff(req));
+    if (!actor) throw new ApiError(401, 'UNAUTHORIZED', 'Authentication required');
+    const target = await prisma.order.findFirst({
+      where: { OR: [{ id: String(req.params.id) }, { publicOrderId: String(req.params.id) }] },
+      select: { id: true },
+    });
+    if (!target) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Order not found');
+
+    const file = await downloadPaymentProofService({
+      orderId: target.id,
+      proofId: String(req.params.proofId),
+      actorId: actor.userId,
+      actorRole: actor.role,
+    });
+    res.setHeader('content-type', file.mimeType);
+    res.setHeader('content-disposition', `attachment; filename="${file.filename.replace(/"/g, '')}"`);
+    res.setHeader('cache-control', 'no-store');
+    res.send(file.data);
   })
 );
 

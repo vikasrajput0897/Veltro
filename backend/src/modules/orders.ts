@@ -9,7 +9,7 @@ import {
   parseInrToPaise,
   parseUsdtToUnits,
 } from '../domain/money.js';
-import { getUserUsdtBalances, postBalancedJournal, userAccountKey } from '../domain/ledger.js';
+import { getUserUsdtBalances, lockLedgerAccountsInOrder, postBalancedJournal, userAccountKey } from '../domain/ledger.js';
 import { assertTradingAllowed } from './config.js';
 import { createNotification, recordAuditLog } from './audit.js';
 import { processOutboxEventById } from './outbox.js';
@@ -19,7 +19,7 @@ import { formatUtcAndIst } from './receipts.js';
 import { env } from '../config/env.js';
 import type { CustodySimulationBehavior } from './custody.js';
 
-export async function assertEligibleTrader(userId: string, role: 'SELLER' | 'BUYER') {
+export async function assertEligibleTrader(userId: string, role: 'SELLER' | 'BUYER' | 'TAKER_BUYER') {
   const user = await prisma.user.findUnique({
     where: { id: userId },
     include: { riskHolds: { where: { status: 'ACTIVE' } } },
@@ -36,44 +36,51 @@ export async function assertEligibleTrader(userId: string, role: 'SELLER' | 'BUY
     throw new ApiError(403, 'RISK_HOLD_ACTIVE', `Trading paused under hold (${blockingHold.reasonCode})`);
   }
   if (role === 'BUYER' && user.role !== 'BUYER' && user.role !== 'ADMIN') {
-    throw new ApiError(403, 'BUYER_APPROVAL_REQUIRED', 'Buyer approval is required to post bids');
+    throw new ApiError(403, 'BUYER_APPROVAL_REQUIRED', 'Buyer approval is required to post buy bids');
   }
   return user;
 }
 
 export async function createQuoteService(params: {
-  sellerId: string;
+  actorUserId?: string;
+  sellerId?: string;
   bidId: string;
   quantity?: string;
   inrAmount?: string;
 }) {
+  const actorUserId = params.actorUserId ?? params.sellerId ?? '';
   const cfg = await assertTradingAllowed();
-  await assertEligibleTrader(params.sellerId, 'SELLER');
 
   const bid = await prisma.bid.findFirst({
     where: { OR: [{ id: params.bidId }, { publicBidId: params.bidId }] },
     include: { buyer: true, paymentMethod: true },
   });
-  if (!bid) throw new ApiError(404, 'BID_NOT_FOUND', 'Buyer bid not found');
+  if (!bid) throw new ApiError(404, 'BID_NOT_FOUND', 'P2P offer not found');
   if (bid.status !== 'ACTIVE' || bid.expiresAt <= new Date()) {
-    throw new ApiError(409, 'BID_UNAVAILABLE', 'Buyer bid is paused, closed, or expired');
+    throw new ApiError(409, 'BID_UNAVAILABLE', 'This P2P offer is paused, closed, or expired');
   }
-  if (bid.buyerId === params.sellerId) {
+  if (bid.buyerId === actorUserId) {
     throw new ApiError(422, 'SELF_TRADE_FORBIDDEN', 'Self-trading is prohibited');
   }
-  if (bid.buyer.kycStatus !== 'APPROVED' || bid.buyer.status !== 'ACTIVE') {
+  if (bid.buyer.kycStatus !== 'APPROVED' || bid.buyer.status !== 'ACTIVE' || bid.buyer.tradingRestricted) {
     throw new ApiError(409, 'BUYER_UNAVAILABLE', 'Counterparty is ineligible');
   }
 
-  const sellerMethod = await prisma.paymentMethod.findFirst({
-    where: { ownerId: params.sellerId, methodType: bid.paymentMethodType, status: 'ACTIVE' },
+  const isSellAd = bid.side === 'SELL';
+  await assertEligibleTrader(actorUserId, isSellAd ? 'TAKER_BUYER' : 'SELLER');
+
+  const sellerId = isSellAd ? bid.buyerId : actorUserId;
+  const buyerId = isSellAd ? actorUserId : bid.buyerId;
+
+  const actorMethod = await prisma.paymentMethod.findFirst({
+    where: { ownerId: actorUserId, methodType: bid.paymentMethodType, status: 'ACTIVE' },
     orderBy: { version: 'desc' },
   });
-  if (!sellerMethod) {
+  if (!actorMethod) {
     throw new ApiError(
       422,
       'PAYMENT_METHOD_REQUIRED',
-      `Add an active ${bid.paymentMethodType} bank/UPI method before quoting this bid`
+      `Add an active ${bid.paymentMethodType} bank/UPI method in Account before ${isSellAd ? 'buying' : 'selling'} on this offer`
     );
   }
 
@@ -103,15 +110,22 @@ export async function createQuoteService(params: {
     );
   }
   if (math.quantityUnits > bid.remainingUnits) {
-    throw new ApiError(422, 'INSUFFICIENT_BID_CAPACITY', 'Requested quantity exceeds bid remaining capacity');
+    throw new ApiError(422, 'INSUFFICIENT_BID_CAPACITY', 'Requested quantity exceeds offer remaining capacity');
   }
 
-  const balances = await getUserUsdtBalances(prisma, params.sellerId);
-  if (balances.availableUnits < math.requiredUnits) {
+  const sellerBalances = await getUserUsdtBalances(prisma, sellerId);
+  if (sellerBalances.availableUnits < math.requiredUnits) {
+    if (isSellAd) {
+      throw new ApiError(
+        409,
+        'SELLER_INSUFFICIENT_BALANCE',
+        `Seller currently has ${formatUsdt(sellerBalances.availableUnits)} available USDT, which is below the ${formatUsdt(math.requiredUnits)} USDT required (incl. escrow fee)`
+      );
+    }
     throw new ApiError(
       422,
       'INSUFFICIENT_BALANCE',
-      `Insufficient available USDT: need ${formatUsdt(math.requiredUnits)} USDT (incl. ${formatUsdt(math.feeUnits)} fee), have ${formatUsdt(balances.availableUnits)} USDT`
+      `Insufficient available USDT: need ${formatUsdt(math.requiredUnits)} USDT (incl. ${formatUsdt(math.feeUnits)} fee), have ${formatUsdt(sellerBalances.availableUnits)} USDT`
     );
   }
 
@@ -120,8 +134,8 @@ export async function createQuoteService(params: {
     data: {
       bidId: bid.id,
       bidVersion: bid.version,
-      sellerId: params.sellerId,
-      buyerId: bid.buyerId,
+      sellerId,
+      buyerId,
       rate: bid.rate,
       quantityUnits: math.quantityUnits,
       feeUnits: math.feeUnits,
@@ -139,6 +153,10 @@ export async function createQuoteService(params: {
     quote_id: quote.id,
     bid_id: bid.publicBidId,
     bid_version: quote.bidVersion,
+    side: bid.side,
+    role: isSellAd ? 'BUYER' : 'SELLER',
+    counterparty_name: bid.buyer.displayName,
+    counterparty_ref: bid.buyer.publicRef,
     asset: 'USDT',
     fiat: 'INR',
     rate: rateStr,
@@ -161,14 +179,16 @@ export async function createQuoteService(params: {
 }
 
 export async function createOrderFromQuoteService(params: {
-  sellerId: string;
+  actorUserId?: string;
+  sellerId?: string;
   quoteId: string;
   requestId: string;
   simulateBehavior?: CustodySimulationBehavior;
   skipInlineDispatch?: boolean;
 }) {
+  const actorUserId = params.actorUserId ?? params.sellerId ?? '';
   await assertTradingAllowed();
-  await assertEligibleTrader(params.sellerId, 'SELLER');
+  await assertEligibleTrader(actorUserId, 'TAKER_BUYER');
 
   const txResult = await prisma.$transaction(async (tx) => {
     const lockedQuote = await tx.$queryRaw<Array<{ id: string }>>`
@@ -177,9 +197,24 @@ export async function createOrderFromQuoteService(params: {
     if (lockedQuote.length === 0) throw new ApiError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
 
     const quote = await tx.quote.findUnique({ where: { id: params.quoteId } });
-    if (!quote || quote.sellerId !== params.sellerId) {
+    if (!quote) {
       throw new ApiError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
     }
+
+    // Lock Bid row first in deterministic order (PRD 09.05)
+    await tx.$queryRaw`SELECT "id" FROM "Bid" WHERE "id" = ${quote.bidId} FOR UPDATE`;
+    const bid = await tx.bid.findUnique({
+      where: { id: quote.bidId },
+      include: { buyer: true, paymentMethod: true },
+    });
+    if (!bid) throw new ApiError(404, 'BID_NOT_FOUND', 'Offer not found');
+
+    const isSellAd = bid.side === 'SELL';
+    const expectedInitiatorId = isSellAd ? quote.buyerId : quote.sellerId;
+    if (expectedInitiatorId !== actorUserId) {
+      throw new ApiError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
+    }
+
     if (quote.usedAt) {
       const existingOrder = await tx.order.findUnique({ where: { quoteId: quote.id } });
       if (existingOrder) return { order: existingOrder, outboxId: null as string | null };
@@ -189,38 +224,54 @@ export async function createOrderFromQuoteService(params: {
       throw new ApiError(409, 'QUOTE_EXPIRED', 'Quote expired; request a fresh review');
     }
 
-    // Lock Bid row first in deterministic order (PRD 09.05)
-    await tx.$queryRaw`SELECT "id" FROM "Bid" WHERE "id" = ${quote.bidId} FOR UPDATE`;
-    const bid = await tx.bid.findUnique({
-      where: { id: quote.bidId },
-      include: { buyer: true, paymentMethod: true },
-    });
-    if (!bid || bid.status !== 'ACTIVE' || bid.expiresAt <= new Date()) {
-      throw new ApiError(409, 'STATE_CHANGED', 'Buyer bid is no longer active');
+    if (bid.status !== 'ACTIVE' || bid.expiresAt <= new Date()) {
+      throw new ApiError(409, 'STATE_CHANGED', 'Offer is no longer active');
     }
     if (bid.version !== quote.bidVersion) {
-      throw new ApiError(409, 'STATE_CHANGED', 'Bid terms changed; request a fresh quote');
+      throw new ApiError(409, 'STATE_CHANGED', 'Offer terms changed; request a fresh quote');
     }
     if (bid.remainingUnits < quote.quantityUnits) {
-      throw new ApiError(409, 'INSUFFICIENT_BID_CAPACITY', 'Remaining bid capacity is insufficient');
+      throw new ApiError(409, 'INSUFFICIENT_BID_CAPACITY', 'Remaining offer capacity is insufficient');
     }
 
+    const buyerUser = await tx.user.findUniqueOrThrow({ where: { id: quote.buyerId } });
     const buyerOpenCount = await tx.order.count({
       where: {
-        buyerId: bid.buyerId,
+        buyerId: quote.buyerId,
         state: { in: ['RESERVING', 'AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING', 'DISPUTED'] },
       },
     });
-    if (buyerOpenCount >= bid.buyer.maxOpenOrders) {
+    if (buyerOpenCount >= buyerUser.maxOpenOrders) {
       throw new ApiError(409, 'BUYER_OPEN_LIMIT_REACHED', 'Buyer reached max open orders');
     }
 
-    const sellerMethod = await tx.paymentMethod.findFirst({
-      where: { ownerId: params.sellerId, methodType: bid.paymentMethodType, status: 'ACTIVE' },
+    const actorMethod = await tx.paymentMethod.findFirst({
+      where: { ownerId: actorUserId, methodType: bid.paymentMethodType, status: 'ACTIVE' },
       orderBy: { version: 'desc' },
     });
-    if (!sellerMethod) {
+    if (!actorMethod) {
       throw new ApiError(422, 'PAYMENT_METHOD_REQUIRED', `No active ${bid.paymentMethodType} method found`);
+    }
+
+    const sellerMethod = isSellAd ? bid.paymentMethod : actorMethod;
+    const buyerMethod = isSellAd ? actorMethod : bid.paymentMethod;
+    if (sellerMethod.status !== 'ACTIVE') {
+      throw new ApiError(409, 'STATE_CHANGED', 'Seller payment method is no longer active');
+    }
+
+    const sellerAccounts = await lockLedgerAccountsInOrder(tx, [
+      userAccountKey(quote.sellerId, 'AVAILABLE'),
+      userAccountKey(quote.sellerId, 'RESERVED'),
+    ]);
+    const availUnits = sellerAccounts.get(userAccountKey(quote.sellerId, 'AVAILABLE'))?.balanceUnits ?? 0n;
+    if (availUnits < quote.requiredUnits) {
+      throw new ApiError(
+        isSellAd ? 409 : 422,
+        isSellAd ? 'SELLER_INSUFFICIENT_BALANCE' : 'INSUFFICIENT_BALANCE',
+        isSellAd
+          ? 'Seller no longer has enough available USDT to lock for this order'
+          : `Insufficient available USDT to lock ${formatUsdt(quote.requiredUnits)} USDT`
+      );
     }
 
     const publicOrderId = generateOpaqueRef('ORD', 5);
@@ -230,21 +281,22 @@ export async function createOrderFromQuoteService(params: {
         quoteId: quote.id,
         bidId: bid.id,
         bidVersion: bid.version,
-        buyerId: bid.buyerId,
-        sellerId: params.sellerId,
+        buyerId: quote.buyerId,
+        sellerId: quote.sellerId,
         sellerMethodId: sellerMethod.id,
         sellerMethodVersion: sellerMethod.version,
-        buyerMethodId: bid.paymentMethodId,
-        buyerMethodVersion: bid.paymentMethod.version,
+        buyerMethodId: buyerMethod.id,
+        buyerMethodVersion: buyerMethod.version,
         snapshotJson: {
           bidPublicId: bid.publicBidId,
           bidVersion: bid.version,
+          side: bid.side,
           paymentMethodType: bid.paymentMethodType,
           paymentWindowMinutes: bid.paymentWindowMin,
           sellerReceivingMask: sellerMethod.maskedAccount,
           sellerVerifiedName: sellerMethod.beneficiaryName,
-          buyerPayingMask: bid.paymentMethod.maskedAccount,
-          buyerVerifiedName: bid.paymentMethod.beneficiaryName,
+          buyerPayingMask: buyerMethod.maskedAccount,
+          buyerVerifiedName: buyerMethod.beneficiaryName,
           feeConfigVersion: quote.feeConfigVersion,
           taxConfigVersion: quote.taxConfigVersion,
         } as Prisma.InputJsonValue,
@@ -264,10 +316,10 @@ export async function createOrderFromQuoteService(params: {
       orderId: createdOrder.id,
       kind: 'ORDER_RESERVATION',
       description: `Reserve ${formatUsdt(quote.requiredUnits)} USDT for ${publicOrderId}`,
-      createdByActor: params.sellerId,
+      createdByActor: actorUserId,
       postings: [
-        { ownerKey: userAccountKey(params.sellerId, 'AVAILABLE'), signedUnits: -quote.requiredUnits },
-        { ownerKey: userAccountKey(params.sellerId, 'RESERVED'), signedUnits: quote.requiredUnits },
+        { ownerKey: userAccountKey(quote.sellerId, 'AVAILABLE'), signedUnits: -quote.requiredUnits },
+        { ownerKey: userAccountKey(quote.sellerId, 'RESERVED'), signedUnits: quote.requiredUnits },
       ],
     });
 
@@ -290,12 +342,12 @@ export async function createOrderFromQuoteService(params: {
 
     await recordAuditLog(tx, {
       requestId: params.requestId,
-      actorRole: 'MEMBER',
-      actorId: params.sellerId,
+      actorRole: isSellAd ? 'BUYER' : 'MEMBER',
+      actorId: actorUserId,
       action: 'ORDER_CREATED_RESERVING',
       targetType: 'Order',
       targetId: createdOrder.id,
-      metadata: { publicOrderId, quoteId: quote.id, reservedUnits: quote.requiredUnits.toString() },
+      metadata: { publicOrderId, side: bid.side, quoteId: quote.id, reservedUnits: quote.requiredUnits.toString() },
     });
 
     return { order: createdOrder, outboxId: outbox.id };
@@ -665,6 +717,7 @@ export function serializeOrderForParticipant(
     frozen_by_dispute: order.frozenByDispute,
     allowed_actions: allowedActions,
     snapshot: {
+      side: snapshot.side ?? 'BUY',
       payment_method_type: snapshot.paymentMethodType ?? null,
       payment_window_minutes: snapshot.paymentWindowMinutes ?? 15,
       seller_receiving_mask: snapshot.sellerReceivingMask ?? null,

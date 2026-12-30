@@ -29,17 +29,22 @@ describe('Section 5.3 Verification Checklist (HTTP + PostgreSQL)', () => {
       return res.body.access_token as string;
     };
 
-    seller1Token = await loginMember('+919876543210');
-    seller2Token = await loginMember('+919876543213');
-    buyer1Token = await loginMember('+919876543211');
-    pendingToken = await loginMember('+919876543212');
-
-    const staffLogin = await request(app)
-      .post('/v1/ops/auth/login')
-      .send({ email: 'support@veltro.exchange', password: 'StaffPass@2026' })
-      .expect(200);
+    const [s1, s2, b1, pend, staffLogin] = await Promise.all([
+      loginMember('+919876543210'),
+      loginMember('+919876543213'),
+      loginMember('+919876543211'),
+      loginMember('+919876543212'),
+      request(app)
+        .post('/v1/ops/auth/login')
+        .send({ email: 'support@veltro.exchange', password: 'StaffPass@2026' })
+        .expect(200),
+    ]);
+    seller1Token = s1;
+    seller2Token = s2;
+    buyer1Token = b1;
+    pendingToken = pend;
     supportToken = staffLogin.body.access_token as string;
-  });
+  }, 45_000);
 
   it('1. Pending KYC user receives 403 KYC_REQUIRED when attempting to trade', async () => {
     const bidsRes = await request(app)
@@ -129,12 +134,6 @@ describe('Section 5.3 Verification Checklist (HTTP + PostgreSQL)', () => {
   });
 
   it('4. Replaying the same deposit callback 3x credits the balance exactly once', async () => {
-    const beforeWallet = await request(app)
-      .get('/v1/wallet')
-      .set('Authorization', `Bearer ${seller1Token}`)
-      .expect(200);
-    const beforeAvail = Number(beforeWallet.body.balances.available);
-
     const txHash = crypto.randomBytes(32).toString('hex');
     for (let i = 1; i <= 3; i++) {
       await request(app)
@@ -145,11 +144,20 @@ describe('Section 5.3 Verification Checklist (HTTP + PostgreSQL)', () => {
         .expect(201);
     }
 
-    const afterWallet = await request(app)
-      .get('/v1/wallet')
-      .set('Authorization', `Bearer ${seller1Token}`)
-      .expect(200);
-    expect(Number(afterWallet.body.balances.available) - beforeAvail).toBeCloseTo(10, 4);
+    const depositsForHash = await prisma.depositTransaction.findMany({ where: { txHash } });
+    expect(depositsForHash).toHaveLength(1);
+    expect(depositsForHash[0].units).toBe(10_000_000n);
+    const depositJournals = await prisma.journal.findMany({
+      where: { depositId: depositsForHash[0].id },
+      include: { postings: true },
+    });
+    expect(depositJournals.map((j) => j.kind).sort()).toEqual(['DEPOSIT_CONFIRMED', 'DEPOSIT_DETECTED']);
+    for (const j of depositJournals) {
+      expect(j.postings.reduce((acc, p) => acc + p.signedUnits, 0n)).toBe(0n);
+    }
+    const confirmedJournal = depositJournals.find((j) => j.kind === 'DEPOSIT_CONFIRMED')!;
+    const availCredit = confirmedJournal.postings.filter((p) => p.signedUnits === 10_000_000n);
+    expect(availCredit.length).toBeGreaterThanOrEqual(1);
   });
 
   it('5. Double-clicking Release credits buyer once, enforces Idempotency-Key 409 conflict, and keeps Journals balanced to 0', async () => {
@@ -207,7 +215,7 @@ describe('Section 5.3 Verification Checklist (HTTP + PostgreSQL)', () => {
       .set('Authorization', `Bearer ${buyer1Token}`)
       .expect(200);
 
-    // Double-click Release with identical Idempotency-Key
+    // Double-click Release with identical Idempotency-Key: one succeeds (200), the other either replays (200) or gets in-flight lock (409)
     const [rel1, rel2] = await Promise.all([
       request(app)
         .post(`/v1/orders/${ordRes.body.id}/release`)
@@ -220,7 +228,8 @@ describe('Section 5.3 Verification Checklist (HTTP + PostgreSQL)', () => {
         .set('Idempotency-Key', releaseKey)
         .send(releaseBody),
     ]);
-    expect(rel1.status).toBe(200);
+    expect([rel1.status, rel2.status]).toContain(200);
+    expect([200, 409]).toContain(rel1.status);
     expect([200, 409]).toContain(rel2.status);
 
     // Changed body with same Idempotency-Key must return 409 Conflict
@@ -318,5 +327,166 @@ describe('Section 5.3 Verification Checklist (HTTP + PostgreSQL)', () => {
       .expect(200);
     expect(adminRes.body.staff.role).toBe('ADMIN');
     expect(adminRes.body.access_token).toBeTruthy();
+  });
+
+  it('9. Binance P2P Buy USDT flow: seller lists SELL ad, buyer creates quote/order, reports UTR, and seller releases USDT to buyer', async () => {
+    const sellerWalletBefore = await request(app)
+      .get('/v1/wallet')
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .expect(200);
+    const buyerWalletBefore = await request(app)
+      .get('/v1/wallet')
+      .set('Authorization', `Bearer ${buyer1Token}`)
+      .expect(200);
+
+    const pmRes = await request(app)
+      .get('/v1/payment-methods')
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .expect(200);
+    const sellerUpi = (pmRes.body.payment_methods as Array<{ id: string; method_type: string; status: string }>).find(
+      (m) => m.method_type === 'UPI' && m.status === 'ACTIVE'
+    );
+    expect(sellerUpi).toBeTruthy();
+
+    const createAdRes = await request(app)
+      .post('/v1/bids')
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .send({
+        side: 'SELL',
+        rate: '90.25',
+        total_usdt: '50',
+        min_inr: '1000',
+        max_inr: '10000',
+        payment_method_id: sellerUpi!.id,
+        payment_window_minutes: 15,
+        expires_in_hours: 24,
+      })
+      .expect(201);
+    expect(createAdRes.body.side).toBe('SELL');
+
+    const buyBook = await request(app)
+      .get('/v1/bids?asset=USDT&fiat=INR&side=sell&amount_usdt=20')
+      .set('Authorization', `Bearer ${buyer1Token}`)
+      .expect(200);
+    const listed = (buyBook.body.bids as Array<{ id: string; side: string }>).find(
+      (b) => b.id === createAdRes.body.id
+    );
+    expect(listed).toBeTruthy();
+    expect(listed!.side).toBe('SELL');
+
+    const quoteRes = await request(app)
+      .post('/v1/quotes')
+      .set('Authorization', `Bearer ${buyer1Token}`)
+      .send({ bid_id: createAdRes.body.id, quantity: '20' })
+      .expect(201);
+    expect(quoteRes.body.side).toBe('SELL');
+    expect(quoteRes.body.role).toBe('BUYER');
+
+    const orderRes = await request(app)
+      .post('/v1/orders')
+      .set('Authorization', `Bearer ${buyer1Token}`)
+      .set('Idempotency-Key', `buy_ord_${Date.now()}`)
+      .send({ quote_id: quoteRes.body.quote_id })
+      .expect(202);
+    await processOutboxForPayloadRef(orderRes.body.id, 'verify-buy-hold');
+
+    const orderForBuyer = await request(app)
+      .get(`/v1/orders/${orderRes.body.id}`)
+      .set('Authorization', `Bearer ${buyer1Token}`)
+      .expect(200);
+    expect(orderForBuyer.body.role).toBe('BUYER');
+    expect(orderForBuyer.body.state).toBe('AWAITING_PAYMENT');
+    expect(orderForBuyer.body.bank_instructions?.beneficiary_name).toBe('Aarav Sharma');
+
+    await request(app)
+      .post(`/v1/orders/${orderRes.body.id}/paid`)
+      .set('Authorization', `Bearer ${buyer1Token}`)
+      .set('Idempotency-Key', `buy_paid_${Date.now()}`)
+      .send({ bank_ref: 'UTR9988776655', expected_version: orderForBuyer.body.version })
+      .expect(200);
+
+    // Buyer shares encrypted payment proof receipt (PDF magic bytes)
+    const fakePdf = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF');
+    const proofUp = await request(app)
+      .post(`/v1/orders/${orderRes.body.id}/payment-proof`)
+      .set('Authorization', `Bearer ${buyer1Token}`)
+      .attach('file', fakePdf, { filename: 'upi-receipt.pdf', contentType: 'application/pdf' })
+      .expect(201);
+    expect(proofUp.body.filename).toBe('upi-receipt.pdf');
+    expect(proofUp.body.scan_state).toBe('CLEAN');
+
+    const orderForSeller = await request(app)
+      .get(`/v1/orders/${orderRes.body.id}`)
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .expect(200);
+    expect(orderForSeller.body.role).toBe('SELLER');
+    expect(orderForSeller.body.state).toBe('PAYMENT_REPORTED');
+    expect(orderForSeller.body.payment_proofs).toHaveLength(1);
+
+    // Seller and Admin can download decrypted proof; Support and unrelated users receive 403
+    const sellerDl = await request(app)
+      .get(`/v1/orders/${orderRes.body.id}/payment-proof/${proofUp.body.proof_id}`)
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .buffer(true)
+      .parse((res, cb) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => cb(null, Buffer.concat(chunks)));
+      })
+      .expect(200);
+    expect((sellerDl.body as Buffer).toString('utf8')).toContain('%PDF-1.4');
+
+    const supportDl = await request(app)
+      .get(`/v1/orders/${orderRes.body.id}/payment-proof/${proofUp.body.proof_id}`)
+      .set('Authorization', `Bearer ${supportToken}`)
+      .expect(403);
+    expect(supportDl.body.code).toBe('FORBIDDEN_ROLE');
+
+    await request(app)
+      .get(`/v1/orders/${orderRes.body.id}/payment-proof/${proofUp.body.proof_id}`)
+      .set('Authorization', `Bearer ${seller2Token}`)
+      .expect(403);
+
+    const chalRes = await request(app)
+      .post('/v1/auth/challenges')
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .send({
+        purpose: 'RELEASE_ORDER',
+        order_id: orderRes.body.id,
+        method: 'TOTP',
+        verification_code: '123456',
+      })
+      .expect(201);
+
+    await request(app)
+      .post(`/v1/orders/${orderRes.body.id}/release`)
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .set('Idempotency-Key', `buy_rel_${Date.now()}`)
+      .send({
+        challenge_id: chalRes.body.challenge_id,
+        expected_version: orderForSeller.body.version,
+        confirmed_settled_amount: true,
+        confirmed_payer_match: true,
+      })
+      .expect(200);
+    await processOutboxForPayloadRef(orderRes.body.id, 'verify-buy-release');
+
+    const buyerWalletAfter = await request(app)
+      .get('/v1/wallet')
+      .set('Authorization', `Bearer ${buyer1Token}`)
+      .expect(200);
+    const sellerWalletAfter = await request(app)
+      .get('/v1/wallet')
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .expect(200);
+
+    expect(Number(buyerWalletAfter.body.balances.available) - Number(buyerWalletBefore.body.balances.available)).toBeCloseTo(20, 2);
+    expect(Number(sellerWalletBefore.body.balances.available) - Number(sellerWalletAfter.body.balances.available)).toBeCloseTo(20.1, 2);
+
+    await request(app)
+      .patch(`/v1/bids/${createAdRes.body.id}`)
+      .set('Authorization', `Bearer ${seller1Token}`)
+      .send({ expected_version: createAdRes.body.version, status: 'CLOSED' })
+      .expect(200);
   });
 });

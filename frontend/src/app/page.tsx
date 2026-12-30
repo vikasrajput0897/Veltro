@@ -32,8 +32,8 @@ export default function LandingPage() {
             <a href="#how-it-works" className="transition hover:text-slate-100">
               Settlement Flow
             </a>
-            <Link href="/sell" className="transition hover:text-slate-100">
-              Live Market
+            <Link href="/buy" className="transition hover:text-slate-100">
+              P2P Market
             </Link>
             <a href="#security" className="transition hover:text-slate-100">
               Security
@@ -70,20 +70,26 @@ export default function LandingPage() {
                 Zero Platform Fiat Custody · Atomic TRC-20 Escrow
               </span>
               <h1 className="text-3xl font-semibold tracking-tight text-slate-50 sm:text-5xl sm:leading-[1.12]">
-                Sell USDT directly to your verified Indian bank account.
+                Buy &amp; sell USDT directly with Indian bank rails.
               </h1>
               <p className="max-w-xl text-base leading-relaxed text-brand-muted sm:text-lg">
-                Lock TRC-20 USDT in deterministic escrow against fixed-rate buyer bids, verify direct
-                IMPS/UPI credit in your bank app, and authorize release with bound 2FA.
+                Browse verified P2P sellers and buyers, lock TRC-20 USDT in deterministic escrow, transfer
+                IMPS/UPI directly between verified banks, and authorize release with bound 2FA.
               </p>
 
               <div className="flex flex-wrap gap-3 pt-1">
                 <Link
-                  href="/sell"
+                  href="/buy"
                   className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-emerald-500 px-6 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
                 >
-                  Browse Live Bids
+                  Buy USDT
                   <ArrowRight className="h-4 w-4" />
+                </Link>
+                <Link
+                  href="/sell"
+                  className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-6 text-sm font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
+                >
+                  Sell USDT
                 </Link>
                 <Link
                   href="/login"

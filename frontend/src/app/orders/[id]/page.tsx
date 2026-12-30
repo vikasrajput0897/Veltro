@@ -58,6 +58,16 @@ interface OrderDetail {
   } | null;
   buyer: { public_ref: string; verified_name: string };
   seller: { public_ref: string; verified_name: string };
+  payment_proofs: Array<{
+    id: string;
+    filename: string;
+    mime_type: string;
+    size_bytes: number;
+    scan_state: string;
+    created_at: string;
+    created_utc?: string;
+    created_ist?: string;
+  }>;
   messages: Array<{ id: string; sender_role: string; is_mine: boolean; body: string; created_at: string }>;
   disputes: Array<{
     id: string;
@@ -101,6 +111,8 @@ function OrderDetailContent() {
   const staleOrOffline = !online || Boolean(meError);
 
   const [bankRef, setBankRef] = useState('');
+  const [proofFile, setProofFile] = useState<File | null>(null);
+  const [uploadingProof, setUploadingProof] = useState(false);
   const [cancelReason, setCancelReason] = useState('Buyer changed mind before payment');
   const [releaseModalOpen, setReleaseModalOpen] = useState(false);
   const [chkAmount, setChkAmount] = useState(false);
@@ -131,15 +143,34 @@ function OrderDetailContent() {
   }, [orderQuery.data?.state]);
 
   const paidMutation = useMutation({
-    mutationFn: () =>
-      apiFetch(`/v1/orders/${orderQuery.data!.id}/paid`, {
+    mutationFn: async () => {
+      const paidRes = await apiFetch(`/v1/orders/${orderQuery.data!.id}/paid`, {
         method: 'POST',
         idempotencyKey: newIdempotencyKey('paid'),
         body: JSON.stringify({ bank_ref: bankRef.trim(), expected_version: orderQuery.data!.version }),
-      }),
-    onSuccess: () => {
+      });
+      let proofUploadError: string | null = null;
+      if (proofFile) {
+        try {
+          const form = new FormData();
+          form.append('file', proofFile);
+          await apiFetch(`/v1/orders/${orderQuery.data!.id}/payment-proof`, {
+            method: 'POST',
+            body: form,
+          });
+        } catch (err) {
+          proofUploadError =
+            err instanceof Error
+              ? `Payment marked as paid, but proof upload failed (${err.message}). Re-upload below.`
+              : 'Payment marked as paid, but proof upload failed. Re-upload below.';
+        }
+      }
+      return { paidRes, proofUploadError };
+    },
+    onSuccess: ({ proofUploadError }) => {
       setBankRef('');
-      setActionErr(null);
+      setProofFile(null);
+      setActionErr(proofUploadError);
       void queryClient.invalidateQueries({ queryKey: ['order', orderId] });
       reloadMe();
     },
@@ -230,6 +261,25 @@ function OrderDetailContent() {
     },
     onError: (e) => setActionErr(e instanceof Error ? e.message : 'Dispute submission failed'),
   });
+
+  async function handlePaymentProofUpload(targetOrderId: string, file: File) {
+    setActionErr(null);
+    if (file.size > 10 * 1024 * 1024) {
+      setActionErr('Payment proof file exceeds maximum 10 MB limit.');
+      return;
+    }
+    setUploadingProof(true);
+    const form = new FormData();
+    form.append('file', file);
+    try {
+      await apiFetch(`/v1/orders/${targetOrderId}/payment-proof`, { method: 'POST', body: form });
+      void queryClient.invalidateQueries({ queryKey: ['order', orderId] });
+    } catch (e) {
+      setActionErr(e instanceof Error ? e.message : 'Payment proof upload failed');
+    } finally {
+      setUploadingProof(false);
+    }
+  }
 
   async function handleEvidenceUpload(caseId: string, file: File) {
     setActionErr(null);
@@ -478,6 +528,28 @@ function OrderDetailContent() {
                         />
                       </div>
                       <div>
+                        <span className="block text-xs font-medium uppercase tracking-wider text-brand-muted">
+                          Payment Proof Screenshot / Receipt (PDF, JPEG, PNG ≤ 10 MB)
+                        </span>
+                        <label className="mt-1.5 flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-[#2A3548] bg-brand-elevated px-4 py-2.5 text-sm font-medium text-slate-200 transition hover:bg-[#1F2735]">
+                          <Upload className="h-4 w-4 text-emerald-400" />
+                          <span className="truncate">{proofFile ? proofFile.name : 'Attach UPI / IMPS / Bank receipt (recommended)'}</span>
+                          <input
+                            type="file"
+                            accept=".pdf,.jpg,.jpeg,.png"
+                            className="sr-only"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0] ?? null;
+                              if (f && f.size > 10 * 1024 * 1024) {
+                                setActionErr('Payment proof file must be 10 MB or smaller.');
+                                return;
+                              }
+                              setProofFile(f);
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <div>
                         <label htmlFor="cancel-rsn" className="block text-xs font-medium uppercase tracking-wider text-brand-muted">
                           Cancellation reason (if cancelling before payment)
                         </label>
@@ -518,16 +590,35 @@ function OrderDetailContent() {
                 )}
 
                 {order.role === 'BUYER' && order.state === 'PAYMENT_REPORTED' && (
-                  <div className="space-y-1 rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-4 text-sm text-slate-100">
-                    <div className="font-semibold text-emerald-300">Payment Claim Submitted</div>
-                    <div>
-                      Reference: <code className="font-mono font-semibold text-slate-50">{order.payment_claim?.bank_ref ?? order.payment_claim?.bank_ref_mask}</code>
+                  <div className="space-y-3 rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-4 text-sm text-slate-100">
+                    <div className="space-y-1">
+                      <div className="font-semibold text-emerald-300">Payment Claim Submitted</div>
+                      <div>
+                        Reference: <code className="font-mono font-semibold text-slate-50">{order.payment_claim?.bank_ref ?? order.payment_claim?.bank_ref_mask}</code>
+                      </div>
+                      <div className="text-xs text-brand-muted">
+                        Submitted: {order.payment_claim?.reported_utc} · {order.payment_claim?.reported_ist}
+                      </div>
+                      <div className="text-xs text-brand-muted">
+                        Automatic expiry stopped while seller verifies settled bank credit.
+                      </div>
                     </div>
-                    <div className="text-xs text-brand-muted">
-                      Submitted: {order.payment_claim?.reported_utc} · {order.payment_claim?.reported_ist}
-                    </div>
-                    <div className="text-xs text-brand-muted">
-                      Automatic expiry stopped while seller verifies settled bank credit.
+
+                    <div className="border-t border-emerald-500/20 pt-3">
+                      <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-brand-border bg-brand-surface px-3.5 text-xs font-semibold text-slate-100 transition hover:bg-brand-elevated">
+                        <Upload className="h-4 w-4 text-emerald-400" />
+                        <span>{uploadingProof ? 'Uploading Proof...' : 'Upload Additional Payment Proof (PDF/JPEG/PNG ≤10MB)'}</span>
+                        <input
+                          type="file"
+                          accept=".pdf,.jpg,.jpeg,.png"
+                          className="sr-only"
+                          disabled={uploadingProof || staleOrOffline}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handlePaymentProofUpload(order.id, f);
+                          }}
+                        />
+                      </label>
                     </div>
                   </div>
                 )}
@@ -632,8 +723,66 @@ function OrderDetailContent() {
                 )}
 
                 {order.state === 'DISPUTED' && (
-                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-300">
-                    <strong>DISPUTED:</strong> Unresolved USDT remains frozen in custody pending dual-controlled review.
+                  <div className="space-y-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-300">
+                    <div>
+                      <strong>DISPUTED:</strong> Unresolved USDT remains frozen in custody pending dual-controlled review.
+                    </div>
+                    {order.role === 'BUYER' && (
+                      <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-brand-border bg-brand-surface px-3.5 text-xs font-semibold text-slate-100 transition hover:bg-brand-elevated">
+                        <Upload className="h-4 w-4 text-emerald-400" />
+                        <span>{uploadingProof ? 'Uploading Proof...' : 'Upload Payment Proof'}</span>
+                        <input
+                          type="file"
+                          accept=".pdf,.jpg,.jpeg,.png"
+                          className="sr-only"
+                          disabled={uploadingProof || staleOrOffline}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handlePaymentProofUpload(order.id, f);
+                          }}
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                {order.payment_proofs.length > 0 && (
+                  <div className="space-y-2 border-t border-brand-border pt-4">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-brand-muted">
+                      Shared Payment Proof ({order.payment_proofs.length})
+                    </div>
+                    <ul className="space-y-2 text-sm">
+                      {order.payment_proofs.map((proof) => (
+                        <li
+                          key={proof.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-border bg-brand-elevated/60 px-3 py-2"
+                        >
+                          <button
+                            type="button"
+                            disabled={proof.scan_state === 'QUARANTINED'}
+                            onClick={() =>
+                              void apiDownload(
+                                `/v1/orders/${order.id}/payment-proof/${proof.id}`,
+                                proof.filename
+                              )
+                            }
+                            className="inline-flex min-h-[36px] items-center gap-1.5 font-medium text-emerald-400 underline disabled:text-slate-500 disabled:no-underline"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>{proof.filename}</span>
+                          </button>
+                          <div className="flex items-center gap-2 text-xs text-brand-muted">
+                            <span className="font-mono tabular-nums">{(proof.size_bytes / 1024).toFixed(1)} KB</span>
+                            <span className={`rounded-full border px-2.5 py-0.5 font-mono font-semibold ${scanBadgeClass(proof.scan_state)}`}>
+                              {proof.scan_state}
+                            </span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="text-[11px] italic text-brand-muted">
+                      Encrypted &amp; scanned payment receipts are evidence only—verify settled INR directly in your bank account.
+                    </p>
                   </div>
                 )}
               </section>

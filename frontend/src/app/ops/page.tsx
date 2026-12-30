@@ -64,6 +64,14 @@ interface CaseItem {
     seller_ref: string;
   };
   timeline: Array<{ id: string; sender_role: string; body: string; created_at: string }>;
+  payment_proofs: Array<{
+    id: string;
+    originalFilename: string;
+    mimeType: string;
+    sizeBytes: number;
+    scanState: string;
+    restricted?: boolean;
+  }>;
   evidence: Array<{
     id: string;
     originalFilename: string;
@@ -771,6 +779,61 @@ export default function OpsConsolePage() {
                           )}
                         </div>
                       </div>
+
+                      {/* Buyer Payment Proofs */}
+                      {activeCase.payment_proofs?.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="text-xs font-semibold uppercase tracking-wider text-brand-muted">
+                            Buyer Payment Proofs ({activeCase.payment_proofs.length})
+                          </div>
+                          <div className="space-y-2">
+                            {activeCase.payment_proofs.map((proof) => (
+                              <div
+                                key={proof.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3 text-xs"
+                              >
+                                <div className="flex items-center gap-2">
+                                  <FileWarning className="h-4 w-4 text-emerald-400" />
+                                  <div>
+                                    <div className="font-medium text-slate-100">{proof.originalFilename}</div>
+                                    <div className="font-mono text-[11px] text-brand-muted">
+                                      {proof.mimeType} · {(proof.sizeBytes / 1024).toFixed(1)} KB
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`rounded-full border px-2.5 py-0.5 font-mono font-semibold ${
+                                      proof.scanState === 'CLEAN'
+                                        ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                                        : proof.scanState === 'QUARANTINED'
+                                          ? 'border-rose-500/25 bg-rose-500/10 text-rose-300'
+                                          : 'border-amber-500/25 bg-amber-500/10 text-amber-300'
+                                    }`}
+                                  >
+                                    {proof.scanState}
+                                  </span>
+                                  {!proof.restricted && proof.scanState === 'CLEAN' && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void apiDownload(
+                                          `/v1/orders/${activeCase.order.id}/payment-proof/${proof.id}`,
+                                          proof.originalFilename
+                                        )
+                                      }
+                                      className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-emerald-500 px-3 text-xs font-semibold text-slate-950"
+                                    >
+                                      <Download className="h-3.5 w-3.5" />
+                                      View Proof
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {/* Quarantined Evidence Viewer */}
                       <div className="space-y-2">

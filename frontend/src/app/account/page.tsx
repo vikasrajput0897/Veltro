@@ -27,6 +27,7 @@ import { apiFetch, setStoredToken } from '@/lib/api-client';
 interface MyBid {
   id: string;
   bid_id: string;
+  side?: 'BUY' | 'SELL';
   rate: string;
   total_usdt: string;
   remaining_usdt: string;
@@ -639,43 +640,54 @@ export default function AccountPage() {
           </form>
         </section>
 
-        {/* 4. Buyer Permissions & My Bids */}
+        {/* 4. My P2P Ads & Buyer Permissions */}
         <section id="buyer-bids" className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-semibold text-slate-100">Buyer Permissions &amp; My Bids</h2>
+              <h2 className="text-lg font-semibold text-slate-100">My P2P Ads &amp; Buyer Permissions</h2>
               <p className="text-sm text-brand-muted">
-                Status: <strong className="text-slate-200">{meData?.buyer_profile?.approval_status ?? 'NOT_APPLIED'}</strong>
+                Buyer Status: <strong className="text-slate-200">{meData?.buyer_profile?.approval_status ?? 'NOT_APPLIED'}</strong>
                 {meData?.buyer_profile && ` · Daily limit ₹${meData.buyer_profile.daily_exposure_inr}`}
               </p>
             </div>
-            {meData?.buyer_profile?.approval_status === 'APPROVED' ? (
-              <Link
-                href="/bids/new"
-                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
-              >
-                <Plus className="h-4 w-4" />
-                Create Buyer Bid
-              </Link>
-            ) : (
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await apiFetch('/v1/buyer-profile/apply', {
-                      method: 'POST',
-                      body: JSON.stringify({ permitted_methods: ['UPI', 'IMPS'] }),
-                    });
-                    setNotice('Buyer application submitted for compliance review.');
-                  } catch (e) {
-                    setErrMsg(e instanceof Error ? e.message : 'Failed');
-                  }
-                }}
-                className="min-h-[44px] rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
-              >
-                Apply for Buyer Access
-              </button>
-            )}
+            <div className="flex flex-wrap gap-2">
+              {meData?.user.kyc_status === 'APPROVED' && (
+                <Link
+                  href="/bids/new?side=sell"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
+                >
+                  <Plus className="h-4 w-4" />
+                  Post Sell Ad
+                </Link>
+              )}
+              {meData?.buyer_profile?.approval_status === 'APPROVED' ? (
+                <Link
+                  href="/bids/new?side=buy"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 text-sm font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
+                >
+                  <Plus className="h-4 w-4" />
+                  Post Buy Bid
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await apiFetch('/v1/buyer-profile/apply', {
+                        method: 'POST',
+                        body: JSON.stringify({ permitted_methods: ['UPI', 'IMPS'] }),
+                      });
+                      setNotice('Buyer application submitted for compliance review.');
+                    } catch (e) {
+                      setErrMsg(e instanceof Error ? e.message : 'Failed');
+                    }
+                  }}
+                  className="min-h-[44px] rounded-xl border border-brand-border bg-brand-elevated px-4 text-sm font-medium text-slate-200 transition hover:bg-[#1F2735]"
+                >
+                  Apply for Buyer Access
+                </button>
+              )}
+            </div>
           </div>
 
           {myBidsQuery.data?.bids?.map((b) => (
@@ -683,7 +695,16 @@ export default function AccountPage() {
               key={b.id}
               className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand-border bg-brand-elevated/40 p-3.5 text-sm"
             >
-              <div className="text-slate-300">
+              <div className="flex flex-wrap items-center gap-2 text-slate-300">
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                    b.side === 'SELL'
+                      ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                      : 'border-brand-border bg-brand-surface text-slate-300'
+                  }`}
+                >
+                  {b.side === 'SELL' ? 'Sell Ad' : 'Buy Bid'}
+                </span>
                 <span className="font-mono font-semibold text-slate-100">{b.bid_id}</span> ·{' '}
                 <span className="font-mono tabular-nums">₹{Number(b.rate).toFixed(2)}</span> ({b.payment_method_type}) ·{' '}
                 <span className="tabular-nums">Remaining: {b.remaining_usdt}/{b.total_usdt}</span> ·{' '}

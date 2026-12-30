@@ -224,9 +224,19 @@ export default function HomePage() {
           <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-t border-brand-border pt-5">
             <div className="flex flex-wrap gap-3">
               <Link
-                href="/sell"
+                href="/buy"
                 aria-disabled={financialDisabled}
                 className={`inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-emerald-500 px-6 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 ${
+                  financialDisabled ? 'pointer-events-none opacity-50' : ''
+                }`}
+              >
+                Buy USDT
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+              <Link
+                href="/sell"
+                aria-disabled={financialDisabled}
+                className={`inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-6 text-sm font-semibold text-emerald-300 transition hover:bg-emerald-500/20 ${
                   financialDisabled ? 'pointer-events-none opacity-50' : ''
                 }`}
               >
@@ -286,8 +296,7 @@ export default function HomePage() {
               </div>
               <h3 className="mt-3 font-semibold text-slate-100">Lock a 30s Quote</h3>
               <p className="mt-1 text-sm text-brand-muted">
-                Choose a verified buyer bid on <span className="font-medium text-slate-200">Sell</span> and lock
-                your fixed INR payout before committing tokens.
+                Buyers pick a seller ad under <span className="font-medium text-slate-200">Buy USDT</span> or sellers match a buyer bid under <span className="font-medium text-slate-200">Sell USDT</span>.
               </p>
             </div>
             <div className="rounded-2xl border border-brand-border bg-brand-surface p-5">
@@ -299,8 +308,7 @@ export default function HomePage() {
               </div>
               <h3 className="mt-3 font-semibold text-slate-100">Buyer Remits Direct INR</h3>
               <p className="mt-1 text-sm text-brand-muted">
-                Buyer transfers INR via UPI, IMPS, or NEFT straight to your verified bank method
-                before the server deadline.
+                While USDT stays locked in custody, buyer transfers INR via UPI, IMPS, or NEFT straight to seller&apos;s bank and submits UTR.
               </p>
             </div>
             <div className="rounded-2xl border border-brand-border bg-brand-surface p-5">

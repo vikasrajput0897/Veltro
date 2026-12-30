@@ -408,6 +408,17 @@ opsRouter.get(
             buyer: { select: { publicRef: true } },
             seller: { select: { publicRef: true } },
             paymentClaim: { select: { bankRefMask: true, reportedAt: true } },
+            paymentProofs: {
+              orderBy: { createdAt: 'desc' },
+              select: {
+                id: true,
+                originalFilename: true,
+                mimeType: true,
+                sizeBytes: true,
+                scanState: true,
+                createdAt: true,
+              },
+            },
             messages: { orderBy: { createdAt: 'asc' }, take: 40 },
           },
         },
@@ -481,6 +492,21 @@ opsRouter.get(
             body: m.body,
             created_at: m.createdAt.toISOString(),
           })),
+          payment_proofs:
+            actor.role === 'SUPPORT'
+              ? c.order.paymentProofs.map((p) => ({
+                  id: p.id,
+                  originalFilename: '[HIDDEN_FOR_SUPPORT]',
+                  mimeType: p.mimeType,
+                  sizeBytes: p.sizeBytes,
+                  scanState: p.scanState,
+                  restricted: true,
+                }))
+              : c.order.paymentProofs.map((p) => ({
+                  ...p,
+                  createdAt: p.createdAt.toISOString(),
+                  restricted: false,
+                })),
           evidence:
             actor.role === 'SUPPORT'
               ? c.evidenceFiles.map((e) => ({

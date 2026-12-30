@@ -128,12 +128,19 @@ export function kycBadgeClass(status: string): string {
 }
 
 const NAV_ITEMS = [
-  { href: '/home', label: 'Home', icon: Home },
-  { href: '/sell', label: 'Sell', icon: ArrowLeftRight },
+  { href: '/buy', label: 'P2P', icon: ArrowLeftRight },
   { href: '/orders', label: 'Orders', icon: ClipboardList },
   { href: '/wallet', label: 'Wallet', icon: Wallet },
   { href: '/account', label: 'Account', icon: UserCircle },
 ];
+const ALL_NAV_ITEMS = [{ href: '/home', label: 'Home', icon: Home }, ...NAV_ITEMS];
+
+function isNavItemActive(href: string, pathname: string): boolean {
+  if (href === '/buy') {
+    return pathname === '/buy' || pathname.startsWith('/buy/') || pathname === '/sell' || pathname.startsWith('/sell/');
+  }
+  return pathname === href || pathname.startsWith(`${href}/`);
+}
 
 export function useMemberProfile(options: { redirectToLoginOn401?: boolean } = {}) {
   const router = useRouter();
@@ -169,12 +176,13 @@ function initialsFromName(name: string): string {
 
 function pageHeadingFromPath(pathname: string): string {
   if (pathname.startsWith('/sell/review')) return 'Review Locked Quote';
-  if (pathname.startsWith('/sell')) return 'Sell USDT Market';
+  if (pathname.startsWith('/buy')) return 'Buy USDT · P2P Market';
+  if (pathname.startsWith('/sell')) return 'Sell USDT · P2P Market';
   if (pathname.startsWith('/orders/')) return 'Escrow Order Details';
   if (pathname.startsWith('/orders')) return 'Orders & Disputes';
   if (pathname.startsWith('/wallet')) return 'Custody Wallet & Ledger';
   if (pathname.startsWith('/account')) return 'Account, KYC & Bank Rails';
-  if (pathname.startsWith('/bids/new')) return 'Post Buyer Bid';
+  if (pathname.startsWith('/bids/new')) return 'Post P2P Ad';
   return 'Overview';
 }
 
@@ -239,9 +247,9 @@ export function MemberShell({
           </div>
 
           <nav className="flex-1 space-y-1 px-3 py-5" aria-label="Member navigation">
-            {NAV_ITEMS.map((item) => {
+            {ALL_NAV_ITEMS.map((item) => {
               const Icon = item.icon;
-              const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
+              const active = isNavItemActive(item.href, pathname);
               const showBadge = item.href === '/account' && actionCount > 0;
               return (
                 <Link
@@ -373,13 +381,13 @@ export function MemberShell({
                     )}
                   </Link>
                   <Link
-                    href="/sell"
+                    href="/buy"
                     aria-disabled={isStaleOrOffline}
                     className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 ${
                       isStaleOrOffline ? 'pointer-events-none opacity-50' : ''
                     }`}
                   >
-                    Sell USDT
+                    P2P Trade
                     <ArrowRight className="h-4 w-4" />
                   </Link>
                 </>
@@ -534,9 +542,9 @@ export function MemberShell({
           aria-label="Mobile bottom navigation"
           className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-brand-border bg-[#0D1117]/95 backdrop-blur-md lg:hidden"
         >
-          {NAV_ITEMS.map((item) => {
+          {ALL_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
+            const active = isNavItemActive(item.href, pathname);
             const showBadge = item.href === '/account' && actionCount > 0;
             return (
               <Link

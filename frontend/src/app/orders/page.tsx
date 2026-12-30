@@ -4,7 +4,7 @@ import React, { Suspense } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, Search } from 'lucide-react';
+import { ArrowRight, Plus, Search } from 'lucide-react';
 import { MemberShell, useMemberProfile } from '@/components/MemberShell';
 import { apiFetch } from '@/lib/api-client';
 
@@ -71,11 +71,28 @@ function OrdersListContent() {
   return (
     <MemberShell meData={meData} meError={meError} onRetryMe={reloadMe}>
       <div className="space-y-5">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-50">Orders</h1>
-          <p className="mt-0.5 text-sm text-brand-muted">
-            Track active escrow trades, disputes, and settled history. Filters persist on back navigation.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-50">Orders</h1>
+            <p className="mt-0.5 text-sm text-brand-muted">
+              Track active escrow trades, disputes, and settled history. Filters persist on back navigation.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Link
+              href="/buy"
+              className="inline-flex min-h-[44px] items-center rounded-xl border border-brand-border bg-brand-surface px-4 text-sm font-medium text-slate-200 transition hover:bg-brand-elevated"
+            >
+              Buy USDT
+            </Link>
+            <Link
+              href="/bids/new?side=sell"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
+            >
+              <Plus className="h-4 w-4" />
+              List USDT to Sell
+            </Link>
+          </div>
         </div>
 
         <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-brand-border bg-brand-surface p-1.5">
