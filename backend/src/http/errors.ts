@@ -51,6 +51,7 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
       error: err.message,
       code: err.code,
       request_id: requestId,
+      trace_id: requestId,
       ...(err.details ? { details: err.details } : {}),
     });
   }
@@ -60,6 +61,7 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
       error: 'Invalid request parameters',
       code: 'VALIDATION_ERROR',
       request_id: requestId,
+      trace_id: requestId,
       details: {
         fields: err.errors.map((e) => ({
           path: e.path.join('.'),
@@ -74,6 +76,7 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
       error: err.message,
       code: 'INVALID_AMOUNT',
       request_id: requestId,
+      trace_id: requestId,
     });
   }
 
@@ -87,6 +90,7 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     error: 'An unexpected error occurred',
     code: 'INTERNAL_ERROR',
     request_id: requestId,
+    trace_id: requestId,
   });
 }
 

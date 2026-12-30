@@ -15,8 +15,6 @@ for (const candidate of envCandidates) {
   }
 }
 
-const fallbackKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-
 function normalizeOriginUrl(raw: string | undefined, defaultUrl: string): string {
   const val = (raw ?? '').trim();
   if (!val) return defaultUrl;
@@ -57,29 +55,18 @@ export const env = {
     defaultOrigin
   ),
   COOKIE_SAME_SITE: (process.env.COOKIE_SAME_SITE ?? 'lax') as 'lax' | 'none' | 'strict',
-  DATABASE_URL:
-    process.env.DATABASE_URL ??
-    'postgresql://veltro:veltro_dev_password@localhost:5432/veltro?schema=public',
-  DIRECT_URL:
-    process.env.DIRECT_URL ??
-    process.env.DATABASE_URL ??
-    'postgresql://veltro:veltro_dev_password@localhost:5432/veltro?schema=public',
-  JWT_SECRET:
-    process.env.JWT_SECRET ?? 'dev-member-access-secret-change-in-production-32bytes',
-  JWT_REFRESH_SECRET:
-    process.env.JWT_REFRESH_SECRET ?? 'dev-member-refresh-secret-change-in-production-32bytes',
-  JWT_STAFF_SECRET:
-    process.env.JWT_STAFF_SECRET ?? 'dev-staff-access-secret-change-in-production-32bytes',
-  JWT_STAFF_REFRESH_SECRET:
-    process.env.JWT_STAFF_REFRESH_SECRET ??
-    'dev-staff-refresh-secret-change-in-production-32bytes',
-  DATA_ENCRYPTION_KEY: process.env.DATA_ENCRYPTION_KEY ?? fallbackKey,
-  KYC_WEBHOOK_SECRET: process.env.KYC_WEBHOOK_SECRET ?? 'dev-kyc-webhook-secret-change-in-prod',
-  CUSTODY_WEBHOOK_SECRET:
-    process.env.CUSTODY_WEBHOOK_SECRET ?? 'dev-custody-webhook-secret-change-in-prod',
+  DATABASE_URL: (process.env.DATABASE_URL ?? '').trim(),
+  DIRECT_URL: (process.env.DIRECT_URL ?? process.env.DATABASE_URL ?? '').trim(),
+  JWT_SECRET: (process.env.JWT_SECRET ?? '').trim(),
+  JWT_REFRESH_SECRET: (process.env.JWT_REFRESH_SECRET ?? '').trim(),
+  JWT_STAFF_SECRET: (process.env.JWT_STAFF_SECRET ?? '').trim(),
+  JWT_STAFF_REFRESH_SECRET: (process.env.JWT_STAFF_REFRESH_SECRET ?? '').trim(),
+  DATA_ENCRYPTION_KEY: (process.env.DATA_ENCRYPTION_KEY ?? '').trim(),
+  KYC_WEBHOOK_SECRET: (process.env.KYC_WEBHOOK_SECRET ?? '').trim(),
+  CUSTODY_WEBHOOK_SECRET: (process.env.CUSTODY_WEBHOOK_SECRET ?? '').trim(),
   EVIDENCE_STORAGE_DIR: process.env.EVIDENCE_STORAGE_DIR ?? './storage/evidence',
   SANDBOX_MODE: (process.env.SANDBOX_MODE ?? 'true') === 'true',
-  AUTO_SEED_SANDBOX: (process.env.AUTO_SEED_SANDBOX ?? 'true') === 'true',
+  REQUIRE_KYC: process.env.REQUIRE_KYC === 'true',
   ENABLE_INLINE_OUTBOX_DISPATCH: (process.env.ENABLE_INLINE_OUTBOX_DISPATCH ?? 'true') === 'true',
   RUN_EMBEDDED_WORKER: (process.env.RUN_EMBEDDED_WORKER ?? 'true') === 'true',
 
@@ -92,11 +79,19 @@ export const env = {
   CASHFREE_WEBHOOK_SECRET:
     process.env.CASHFREE_WEBHOOK_SECRET ?? process.env.CASHFREE_CLIENT_SECRET ?? '',
 
-  // Custody & TRON Network (Fireblocks / Crypto APIs / TronGrid vs Sandbox)
+  // Custody & TRON Network (TronWeb Hot Wallet / Fireblocks / Crypto APIs / TronGrid vs Sandbox)
   CUSTODY_PROVIDER: (process.env.CUSTODY_PROVIDER ?? 'sandbox') as
     | 'sandbox'
+    | 'tronweb'
     | 'fireblocks'
     | 'cryptoapis',
+  APP_TREASURY_ADDRESS: (process.env.APP_TREASURY_ADDRESS ?? '').trim(),
+  TRON_PRIVATE_KEY: (process.env.TRON_PRIVATE_KEY ?? '').trim(),
+  MIN_WITHDRAWAL_USDT: (process.env.MIN_WITHDRAWAL_USDT ?? '5').trim(),
+  MAX_AUTO_WITHDRAWAL_USDT: (process.env.MAX_AUTO_WITHDRAWAL_USDT ?? '500').trim(),
+  DAILY_WITHDRAWAL_LIMIT_USDT: (process.env.DAILY_WITHDRAWAL_LIMIT_USDT ?? '1000').trim(),
+  WITHDRAWAL_FEE_USDT: (process.env.WITHDRAWAL_FEE_USDT ?? '2.00').trim(),
+  TRON_FEE_LIMIT_SUN: Number(process.env.TRON_FEE_LIMIT_SUN ?? 40_000_000),
   TRON_NETWORK: (process.env.TRON_NETWORK ?? 'mainnet') as 'mainnet' | 'nile',
   TRONGRID_API_URL:
     process.env.TRONGRID_API_URL ||
@@ -122,6 +117,10 @@ export const env = {
   CRYPTOAPIS_API_KEY: process.env.CRYPTOAPIS_API_KEY ?? '',
   CRYPTOAPIS_WALLET_ID: process.env.CRYPTOAPIS_WALLET_ID ?? '',
   CRYPTOAPIS_CALLBACK_SECRET: process.env.CRYPTOAPIS_CALLBACK_SECRET ?? '',
+
+  // Email OTP (Brevo HTTPS API — works on Render without custom domain or SMTP ports)
+  BREVO_API_KEY: (process.env.BREVO_API_KEY ?? '').trim(),
+  EMAIL_FROM: (process.env.EMAIL_FROM ?? '').trim(),
 
   // KYT / AML Screening (Chainalysis / TRM Labs vs Sandbox)
   KYT_PROVIDER: (process.env.KYT_PROVIDER ?? 'sandbox') as 'sandbox' | 'chainalysis' | 'trm',
@@ -152,23 +151,32 @@ export const env = {
 export function assertProductionEnvSafe(): void {
   if (env.NODE_ENV !== 'production') return;
 
-  const insecureDefaults: Array<[string, string]> = [
-    ['JWT_SECRET', 'dev-member-access-secret-change-in-production-32bytes'],
-    ['JWT_REFRESH_SECRET', 'dev-member-refresh-secret-change-in-production-32bytes'],
-    ['JWT_STAFF_SECRET', 'dev-staff-access-secret-change-in-production-32bytes'],
-    ['JWT_STAFF_REFRESH_SECRET', 'dev-staff-refresh-secret-change-in-production-32bytes'],
-    ['DATA_ENCRYPTION_KEY', fallbackKey],
-    ['KYC_WEBHOOK_SECRET', 'dev-kyc-webhook-secret-change-in-prod'],
-    ['CUSTODY_WEBHOOK_SECRET', 'dev-custody-webhook-secret-change-in-prod'],
-  ];
+  const requiredSecrets = [
+    'DATABASE_URL',
+    'JWT_SECRET',
+    'JWT_REFRESH_SECRET',
+    'JWT_STAFF_SECRET',
+    'JWT_STAFF_REFRESH_SECRET',
+    'DATA_ENCRYPTION_KEY',
+    'KYC_WEBHOOK_SECRET',
+    'CUSTODY_WEBHOOK_SECRET',
+  ] as const;
 
-  const bad = insecureDefaults
-    .filter(([key, devVal]) => (env as Record<string, unknown>)[key] === devVal)
-    .map(([key]) => key);
+  const bad: string[] = [];
+  for (const key of requiredSecrets) {
+    const val = (env[key] ?? '').trim();
+    if (!val || /^dev-/i.test(val) || /^change[-_]?me/i.test(val) || val.includes('<')) {
+      bad.push(key);
+      continue;
+    }
+    if (key !== 'DATABASE_URL' && key !== 'DATA_ENCRYPTION_KEY' && val.length < 32) {
+      bad.push(key);
+    }
+  }
 
   if (bad.length > 0) {
     throw new Error(
-      `Refusing to start in NODE_ENV=production with default dev secrets: ${bad.join(', ')}`
+      `Refusing to start in NODE_ENV=production with missing or insecure secrets: ${bad.join(', ')}`
     );
   }
   const keyTrimmed = env.DATA_ENCRYPTION_KEY.trim();
@@ -180,11 +188,22 @@ export function assertProductionEnvSafe(): void {
 
   if (!env.SANDBOX_MODE) {
     const errors: string[] = [];
-    if (env.KYC_PROVIDER === 'sandbox') errors.push('KYC_PROVIDER cannot be sandbox when SANDBOX_MODE=false');
-    if (env.BANK_VERIFY_PROVIDER === 'sandbox') errors.push('BANK_VERIFY_PROVIDER cannot be sandbox when SANDBOX_MODE=false');
+    if (env.REQUIRE_KYC && env.KYC_PROVIDER === 'sandbox') {
+      errors.push('KYC_PROVIDER cannot be sandbox when REQUIRE_KYC=true and SANDBOX_MODE=false');
+    }
+    if (env.REQUIRE_KYC && env.BANK_VERIFY_PROVIDER === 'sandbox') {
+      errors.push('BANK_VERIFY_PROVIDER cannot be sandbox when REQUIRE_KYC=true and SANDBOX_MODE=false');
+    }
     if (env.CUSTODY_PROVIDER === 'sandbox') errors.push('CUSTODY_PROVIDER cannot be sandbox when SANDBOX_MODE=false');
-    if ((env.KYC_PROVIDER === 'cashfree' || env.BANK_VERIFY_PROVIDER === 'cashfree') && (!env.CASHFREE_CLIENT_ID || !env.CASHFREE_CLIENT_SECRET)) {
+    if (
+      env.REQUIRE_KYC &&
+      (env.KYC_PROVIDER === 'cashfree' || env.BANK_VERIFY_PROVIDER === 'cashfree') &&
+      (!env.CASHFREE_CLIENT_ID || !env.CASHFREE_CLIENT_SECRET)
+    ) {
       errors.push('CASHFREE_CLIENT_ID and CASHFREE_CLIENT_SECRET are required for Cashfree Verification Suite');
+    }
+    if (env.CUSTODY_PROVIDER === 'tronweb' && !env.TRON_PRIVATE_KEY) {
+      errors.push('TRON_PRIVATE_KEY is required when CUSTODY_PROVIDER=tronweb');
     }
     if (env.CUSTODY_PROVIDER === 'fireblocks' && (!env.FIREBLOCKS_API_KEY || !env.FIREBLOCKS_PRIVATE_KEY || !env.FIREBLOCKS_VAULT_ACCOUNT_ID)) {
       errors.push('FIREBLOCKS_API_KEY, FIREBLOCKS_PRIVATE_KEY, and FIREBLOCKS_VAULT_ACCOUNT_ID are required for Fireblocks');
@@ -227,9 +246,11 @@ export function getProviderReadinessSummary() {
       configured:
         env.CUSTODY_PROVIDER === 'sandbox'
           ? true
-          : env.CUSTODY_PROVIDER === 'fireblocks'
-            ? Boolean(env.FIREBLOCKS_API_KEY && env.FIREBLOCKS_PRIVATE_KEY && env.FIREBLOCKS_VAULT_ACCOUNT_ID)
-            : Boolean(env.CRYPTOAPIS_API_KEY && env.CRYPTOAPIS_CALLBACK_SECRET),
+          : env.CUSTODY_PROVIDER === 'tronweb'
+            ? Boolean(env.TRON_PRIVATE_KEY)
+            : env.CUSTODY_PROVIDER === 'fireblocks'
+              ? Boolean(env.FIREBLOCKS_API_KEY && env.FIREBLOCKS_PRIVATE_KEY && env.FIREBLOCKS_VAULT_ACCOUNT_ID)
+              : Boolean(env.CRYPTOAPIS_API_KEY && env.CRYPTOAPIS_CALLBACK_SECRET),
     },
     kyt_screening: {
       provider: env.KYT_PROVIDER,

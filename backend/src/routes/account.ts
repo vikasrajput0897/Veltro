@@ -6,6 +6,7 @@ import { ApiError, asyncHandler, reqId } from '../http/errors.js';
 import { consumeVerifiedChallenge, requireMember, type AuthedRequest } from '../auth/session.js';
 import { encryptString, generateOpaqueRef, maskBankIdentifier, sha256Hex } from '../security/crypto.js';
 import { createNotification, recordAuditLog } from '../modules/audit.js';
+import { OPEN_ORDER_STATES } from '../modules/orders.js';
 import { env } from '../config/env.js';
 import {
   fetchCashfreeKycStatus,
@@ -282,6 +283,22 @@ accountRouter.post(
     const user = await prisma.user.findUniqueOrThrow({ where: { id: actor.userId } });
     const parsed = z.object({ redirect_url: z.string().url().optional() }).parse(req.body ?? {});
 
+    // PRD Page 11 Resilience: Do not create another verification session on repeated clicks
+    const existingPending = await prisma.kycCheck.findFirst({
+      where: { userId: actor.userId, decision: 'PENDING' },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (existingPending) {
+      return res.status(200).json({
+        check_id: existingPending.id,
+        provider: existingPending.provider,
+        provider_ref: existingPending.providerRef,
+        status: 'PENDING',
+        session_url: existingPending.sessionUrl,
+        reused: true,
+      });
+    }
+
     const session = await initiateKycSessionWithProvider({
       userId: user.id,
       displayName: user.displayName,
@@ -520,7 +537,10 @@ accountRouter.post(
       orderBy: { decidedAt: 'desc' },
     });
     const score = computeNameMatchScore(check?.verifiedLegalName ?? actor.displayName, parsed.beneficiary_name);
-    const status = score >= 80 && actor.kycStatus === 'APPROVED' ? 'ACTIVE' : 'REVIEW_REQUIRED';
+    const status =
+      !env.REQUIRE_KYC || (score >= 80 && actor.kycStatus === 'APPROVED')
+        ? 'ACTIVE'
+        : 'REVIEW_REQUIRED';
 
     const created = await prisma.paymentMethod.create({
       data: {
@@ -851,7 +871,10 @@ accountRouter.post(
           providerToken: generateOpaqueRef('PM', 6),
           nameMatchScore: score,
           version: existing.version + 1,
-          status: score >= 80 && actor.kycStatus === 'APPROVED' ? 'ACTIVE' : 'REVIEW_REQUIRED',
+          status:
+            !env.REQUIRE_KYC || (score >= 80 && actor.kycStatus === 'APPROVED')
+              ? 'ACTIVE'
+              : 'REVIEW_REQUIRED',
         },
       });
       await tx.paymentMethod.update({
@@ -915,7 +938,7 @@ accountRouter.post(
       const affected = await tx.order.findMany({
         where: {
           OR: [{ sellerMethodId: method.id }, { buyerMethodId: method.id }],
-          state: { in: ['RESERVING', 'AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING'] },
+          state: { in: ['LOCK_PENDING', 'AWAITING_PAYMENT', 'PAYMENT_REVIEW', 'PAID_CLAIMED'] },
         },
       });
       for (const ord of affected) {
@@ -970,14 +993,14 @@ accountRouter.get(
         where: {
           buyerId: user.id,
           createdAt: { gte: startOfDay },
-          state: { notIn: ['CANCELLED', 'EXPIRED', 'FAILED'] },
+          state: { notIn: ['CANCELLED', 'LOCK_FAILED'] },
         },
         select: { grossPaise: true },
       }),
       prisma.order.count({
         where: {
           buyerId: user.id,
-          state: { in: ['RESERVING', 'AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING', 'DISPUTED'] },
+          state: { in: OPEN_ORDER_STATES },
         },
       }),
     ]);
@@ -1004,7 +1027,7 @@ accountRouter.post(
   requireMember,
   asyncHandler(async (req, res) => {
     const actor = (req as AuthedRequest).actor!;
-    if (actor.kycStatus !== 'APPROVED') {
+    if (env.REQUIRE_KYC && actor.kycStatus !== 'APPROVED') {
       throw new ApiError(403, 'KYC_REQUIRED', 'Approve KYC before applying for Buyer status');
     }
     const { permitted_methods } = z
@@ -1015,5 +1038,28 @@ accountRouter.post(
       data: { permittedMethods: permitted_methods },
     });
     res.status(201).json({ approval_status: 'PENDING_REVIEW', permitted_methods });
+  })
+);
+
+accountRouter.post(
+  '/profile/alias',
+  requireMember,
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const { alias } = z
+      .object({
+        alias: z
+          .string()
+          .trim()
+          .min(3)
+          .max(24)
+          .regex(/^[a-zA-Z0-9_-]+$/, 'Alias may contain letters, numbers, underscores, or hyphens'),
+      })
+      .parse(req.body);
+    await prisma.user.update({
+      where: { id: actor.userId },
+      data: { publicAlias: alias },
+    });
+    res.json({ public_alias: alias });
   })
 );

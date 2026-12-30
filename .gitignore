@@ -1,13 +1,103 @@
+# Dependencies
 node_modules/
 **/node_modules/
+.pnp
+.pnp.js
+
+# Build & Framework Outputs
+dist/
+**/dist/
+build/
+**/build/
+out/
+**/out/
 .next/
 **/.next/
-**/dist/
+.turbo/
+**/.turbo/
+.vercel/
 **/.vercel/
+
+# TypeScript & Linter Caches
+*.tsbuildinfo
+**/*.tsbuildinfo
+.eslintcache
+.cache/
+
+# Environment & Secret Files (never commit credentials or keys)
+.env
+.env.*
 **/.env
+**/.env.*
+!.env.example
 !**/.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+credentials*.json
+secrets*.json
+secrets*.yaml
+secrets*.yml
+*.secret
+
+# Local Evidence Storage, Uploads & Database Dumps
 storage/
 **/storage/
+uploads/
+**/uploads/
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.sql.gz
+*.bak
+
+# Prisma Windows Engine Temp Files
+query_engine-*.node.tmp*
+
+# Testing & Coverage
+coverage/
+**/coverage/
+.nyc_output/
+.vitest/
+test-results/
+playwright-report/
+
+# Logs & Package Manager Debug Output
+logs/
 *.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Docker Local Overrides
+docker-compose.override.yml
+
+# Temporary Files
+tmp/
+temp/
+*.tmp
+*.temp
+
+# IDE & Editor Settings
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+
+# OS Generated Files
 .DS_Store
+.Spotlight-V100
+.Trashes
+._*
 Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/

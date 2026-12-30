@@ -5,8 +5,8 @@ import { ApiError } from '../http/errors.js';
 import { getActivePlatformConfig } from './config.js';
 import { custodyPartner, isValidTronAddress } from './custody.js';
 import { screenTronAddress } from './kyt.js';
-import { inspectTronAddressOnChain, verifyTronTrc20TransactionOnChain } from './tron.js';
-import { getUserUsdtBalances, postBalancedJournal, systemAccountKey, userAccountKey } from '../domain/ledger.js';
+import { getActiveUsdtContract, inspectTronAddressOnChain, verifyTronTrc20TransactionOnChain } from './tron.js';
+import { getUserUsdtBalances, lockLedgerAccountsInOrder, postBalancedJournal, systemAccountKey, userAccountKey } from '../domain/ledger.js';
 import { formatUsdt, parseUsdtToUnits } from '../domain/money.js';
 import { consumeVerifiedChallenge } from '../auth/session.js';
 import { createNotification, recordAuditLog } from './audit.js';
@@ -16,46 +16,203 @@ import { env } from '../config/env.js';
 
 export async function getOrInitDepositDetails(userId: string, acknowledgeNetwork = false) {
   const cfg = await getActivePlatformConfig();
+  const activeContract = getActiveUsdtContract();
+  const useSharedTreasury =
+    Boolean(env.APP_TREASURY_ADDRESS) &&
+    isValidTronAddress(env.APP_TREASURY_ADDRESS) &&
+    (env.CUSTODY_PROVIDER === 'sandbox' || env.CUSTODY_PROVIDER === 'tronweb');
+
   let depAddr = await prisma.depositAddress.findUnique({
     where: { userId_network: { userId, network: cfg.enabledNetwork } },
   });
   if (!depAddr) {
     const user = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { publicRef: true } });
-    const allocated = await custodyPartner.allocateDepositAddress({
-      userId,
-      publicRef: user.publicRef,
-      network: cfg.enabledNetwork,
-      tokenContract: cfg.tokenContract,
-    });
+    const allocated = useSharedTreasury
+      ? { address: env.APP_TREASURY_ADDRESS, provider: 'TREASURY_WALLET' }
+      : await custodyPartner.allocateDepositAddress({
+          userId,
+          publicRef: user.publicRef,
+          network: cfg.enabledNetwork,
+          tokenContract: activeContract,
+        });
     depAddr = await prisma.depositAddress.create({
       data: {
         userId,
         network: cfg.enabledNetwork,
-        tokenContract: cfg.tokenContract,
+        tokenContract: activeContract,
         address: allocated.address,
         acknowledgedAt: acknowledgeNetwork ? new Date() : null,
       },
+    }).catch(async (err) => {
+      // Shared treasury address may already exist in DepositAddress (unique address column); reuse gracefully
+      if (useSharedTreasury && err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'P2002') {
+        return {
+          id: `treasury:${userId}`,
+          userId,
+          network: cfg.enabledNetwork,
+          tokenContract: activeContract,
+          address: env.APP_TREASURY_ADDRESS,
+          acknowledgedAt: acknowledgeNetwork ? new Date() : null,
+          createdAt: new Date(),
+        };
+      }
+      throw err;
     });
-  } else if (acknowledgeNetwork && !depAddr.acknowledgedAt) {
+  } else if (acknowledgeNetwork && !depAddr.acknowledgedAt && !depAddr.id.startsWith('treasury:')) {
     depAddr = await prisma.depositAddress.update({
       where: { id: depAddr.id },
       data: { acknowledgedAt: new Date() },
     });
   }
 
-  const acknowledged = Boolean(depAddr.acknowledgedAt);
-  const qrDataUrl = acknowledged ? await QRCode.toDataURL(depAddr.address, { margin: 1, width: 220 }) : null;
+  const displayAddress = useSharedTreasury ? env.APP_TREASURY_ADDRESS : depAddr.address;
+  const acknowledged = useSharedTreasury ? true : Boolean(depAddr.acknowledgedAt);
+  const qrDataUrl = acknowledged ? await QRCode.toDataURL(displayAddress, { margin: 1, width: 220 }) : null;
 
   return {
-    network: depAddr.network,
+    network: cfg.enabledNetwork,
+    tron_network: env.TRON_NETWORK,
+    deposit_mode: useSharedTreasury ? 'TREASURY_TX_HASH' : 'CUSTODY_WEBHOOK',
     asset: 'USDT',
-    token_contract: depAddr.tokenContract,
+    token_contract: activeContract,
     minimum_deposit: formatUsdt(cfg.minDepositUnits, 2),
     required_confirmations: cfg.requiredConfirmations,
     network_acknowledged: acknowledged,
-    address: acknowledged ? depAddr.address : null,
+    address: acknowledged ? displayAddress : null,
     qr_data_url: qrDataUrl,
   };
+}
+
+export async function verifyAndCreditUserTronDeposit(params: {
+  userId: string;
+  txHash: string;
+  requestId: string;
+}) {
+  const cleanHash = params.txHash.trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{64}$/.test(cleanHash)) {
+    throw new ApiError(422, 'INVALID_TX_HASH', 'Enter a valid 64-character TRON transaction hash');
+  }
+  const treasuryAddress = env.APP_TREASURY_ADDRESS;
+  if (!treasuryAddress || !isValidTronAddress(treasuryAddress)) {
+    throw new ApiError(422, 'TREASURY_NOT_CONFIGURED', 'APP_TREASURY_ADDRESS is not configured');
+  }
+
+  const cfg = await getActivePlatformConfig();
+  const expectedContract = getActiveUsdtContract();
+
+  const existing = await prisma.depositTransaction.findUnique({
+    where: { chain_txHash_eventIndex: { chain: cfg.enabledNetwork, txHash: cleanHash, eventIndex: 0 } },
+  });
+  if (existing && existing.userId && existing.userId !== params.userId) {
+    throw new ApiError(409, 'TX_ALREADY_CLAIMED', 'This transaction hash has already been claimed by another account');
+  }
+  if (existing && existing.status === 'CONFIRMED') {
+    return { status: 'CONFIRMED', amount_usdt: formatUsdt(existing.units, 2), confirmations: existing.confirmations, required_confirmations: existing.requiredConfirmations, tx_hash: cleanHash };
+  }
+
+  const chainCheck = await verifyTronTrc20TransactionOnChain({
+    txHash: cleanHash,
+    expectedToAddress: treasuryAddress,
+    expectedTokenContract: expectedContract,
+  });
+  if (!chainCheck.verified || chainCheck.amountUnits <= 0n) {
+    throw new ApiError(
+      422,
+      'DEPOSIT_NOT_FOUND_ON_CHAIN',
+      `No confirmed TRC-20 USDT transfer to ${treasuryAddress} found for this tx hash on ${env.TRON_NETWORK}. Wait ~1 minute after sending and retry.`
+    );
+  }
+
+  const kyt = await screenTronAddress({
+    address: chainCheck.fromAddress ?? treasuryAddress,
+    direction: 'DEPOSIT',
+    userId: params.userId,
+    amountUsdt: formatUsdt(chainCheck.amountUnits, 6),
+    txHash: cleanHash,
+  });
+  const screening = kyt.passed ? 'PASSED' : 'FLAGGED';
+  const finalized = chainCheck.confirmations >= cfg.requiredConfirmations && screening === 'PASSED';
+
+  return prisma.$transaction(async (tx) => {
+    const dep = await tx.depositTransaction.upsert({
+      where: { chain_txHash_eventIndex: { chain: cfg.enabledNetwork, txHash: cleanHash, eventIndex: 0 } },
+      update: {
+        userId: params.userId,
+        confirmations: chainCheck.confirmations,
+        screeningStatus: screening,
+        status: finalized ? 'CONFIRMED' : 'PENDING',
+      },
+      create: {
+        userId: params.userId,
+        chain: cfg.enabledNetwork,
+        txHash: cleanHash,
+        eventIndex: 0,
+        tokenContract: expectedContract,
+        toAddress: treasuryAddress,
+        units: chainCheck.amountUnits,
+        confirmations: chainCheck.confirmations,
+        requiredConfirmations: cfg.requiredConfirmations,
+        screeningStatus: screening,
+        status: finalized ? 'CONFIRMED' : 'PENDING',
+      },
+    });
+
+    await postBalancedJournal(tx, {
+      operationKey: `deposit-pending:${cfg.enabledNetwork}:${cleanHash}:0`,
+      depositId: dep.id,
+      kind: 'DEPOSIT_DETECTED',
+      description: `On-chain TRC-20 deposit detected (${cleanHash.slice(0, 12)}...)`,
+      createdByActor: 'TRONGRID_VERIFY',
+      allowExistingOperation: true,
+      postings: [
+        { ownerKey: systemAccountKey('CUSTODY_PENDING'), signedUnits: -chainCheck.amountUnits },
+        { ownerKey: userAccountKey(params.userId, 'PENDING_DEPOSIT'), signedUnits: chainCheck.amountUnits },
+      ],
+    });
+
+    if (finalized) {
+      await postBalancedJournal(tx, {
+        operationKey: `deposit-confirm:${cfg.enabledNetwork}:${cleanHash}:0`,
+        depositId: dep.id,
+        kind: 'DEPOSIT_CONFIRMED',
+        description: `Confirmed TRC-20 deposit (${cleanHash.slice(0, 12)}...)`,
+        createdByActor: 'TRONGRID_VERIFY',
+        allowExistingOperation: true,
+        postings: [
+          { ownerKey: userAccountKey(params.userId, 'PENDING_DEPOSIT'), signedUnits: -chainCheck.amountUnits },
+          { ownerKey: userAccountKey(params.userId, 'AVAILABLE'), signedUnits: chainCheck.amountUnits },
+          { ownerKey: systemAccountKey('CUSTODY_SETTLED'), signedUnits: -chainCheck.amountUnits },
+          { ownerKey: systemAccountKey('CUSTODY_PENDING'), signedUnits: chainCheck.amountUnits },
+        ],
+      });
+      await createNotification(tx, {
+        userId: params.userId,
+        title: 'USDT deposit credited',
+        body: `${formatUsdt(chainCheck.amountUnits, 2)} USDT verified on TRON (${env.TRON_NETWORK}) and added to your wallet.`,
+        deepLink: '/wallet',
+        category: 'WALLET',
+      });
+    }
+
+    await recordAuditLog(tx, {
+      requestId: params.requestId,
+      actorRole: 'MEMBER',
+      actorId: params.userId,
+      action: finalized ? 'DEPOSIT_VERIFIED_CONFIRMED' : 'DEPOSIT_VERIFIED_PENDING',
+      targetType: 'DepositTransaction',
+      targetId: dep.id,
+      metadata: { txHash: cleanHash, confirmations: chainCheck.confirmations, network: env.TRON_NETWORK },
+    });
+
+    return {
+      status: finalized ? 'CONFIRMED' : 'PENDING',
+      amount_usdt: formatUsdt(chainCheck.amountUnits, 2),
+      confirmations: chainCheck.confirmations,
+      required_confirmations: cfg.requiredConfirmations,
+      tx_hash: cleanHash,
+      network: env.TRON_NETWORK,
+    };
+  });
 }
 
 export async function ingestCustodyDepositEvent(params: {
@@ -407,6 +564,9 @@ export async function createWithdrawalService(params: {
   if (!isValidTronAddress(address)) {
     throw new ApiError(422, 'INVALID_ADDRESS', 'Enter a valid Base58Check TRON (TRC-20) address starting with T');
   }
+  if (env.APP_TREASURY_ADDRESS && address === env.APP_TREASURY_ADDRESS) {
+    throw new ApiError(422, 'INVALID_ADDRESS', 'Cannot withdraw to the platform treasury wallet address');
+  }
 
   if (env.TRONGRID_API_KEY && !env.SANDBOX_MODE) {
     const chainAccount = await inspectTronAddressOnChain(address);
@@ -426,9 +586,24 @@ export async function createWithdrawalService(params: {
   }
 
   const requestedUnits = parseUsdtToUnits(params.unitsStr);
-  const feeUnits = cfg.withdrawalFeeUnits;
+  const envFeeUnits = parseUsdtToUnits(env.WITHDRAWAL_FEE_USDT);
+  const feeUnits = cfg.withdrawalFeeUnits > envFeeUnits ? cfg.withdrawalFeeUnits : envFeeUnits;
+  const minUnits = parseUsdtToUnits(env.MIN_WITHDRAWAL_USDT);
+  const maxUnits = parseUsdtToUnits(env.MAX_AUTO_WITHDRAWAL_USDT);
+  const dailyLimitUnits = parseUsdtToUnits(env.DAILY_WITHDRAWAL_LIMIT_USDT);
+
   if (requestedUnits <= feeUnits) {
-    throw new ApiError(422, 'WITHDRAWAL_TOO_SMALL', `Amount must exceed network fee (${formatUsdt(feeUnits, 2)} USDT)`);
+    throw new ApiError(422, 'WITHDRAWAL_TOO_SMALL', `Amount must exceed the withdrawal fee (${formatUsdt(feeUnits, 2)} USDT)`);
+  }
+  if (requestedUnits < minUnits) {
+    throw new ApiError(422, 'WITHDRAWAL_BELOW_MIN', `Minimum withdrawal is ${formatUsdt(minUnits, 2)} USDT`);
+  }
+  if (requestedUnits > maxUnits) {
+    throw new ApiError(
+      422,
+      'WITHDRAWAL_ABOVE_MAX',
+      `Maximum withdrawal per transaction is ${formatUsdt(maxUnits, 2)} USDT`
+    );
   }
   const netUnits = requestedUnits - feeUnits;
 
@@ -437,7 +612,7 @@ export async function createWithdrawalService(params: {
     include: { riskHolds: { where: { status: 'ACTIVE' } } },
   });
   if (!user) throw new ApiError(401, 'USER_NOT_FOUND', 'User not found');
-  if (user.kycStatus !== 'APPROVED') throw new ApiError(403, 'KYC_REQUIRED', 'KYC approval required');
+  if (env.REQUIRE_KYC && user.kycStatus !== 'APPROVED') throw new ApiError(403, 'KYC_REQUIRED', 'KYC approval required');
   if (user.withdrawalHoldUntil && user.withdrawalHoldUntil > new Date()) {
     throw new ApiError(403, 'WITHDRAWAL_HOLD_ACTIVE', `Withdrawals held until ${user.withdrawalHoldUntil.toISOString()}`);
   }
@@ -446,35 +621,64 @@ export async function createWithdrawalService(params: {
     throw new ApiError(403, 'RISK_HOLD_ACTIVE', `Withdrawals paused under hold (${hold.reasonCode})`);
   }
 
-  const balances = await getUserUsdtBalances(prisma, params.userId);
-  const activeSellAds = await prisma.bid.findMany({
-    where: {
-      buyerId: params.userId,
-      side: 'SELL',
-      status: 'ACTIVE',
-      expiresAt: { gt: new Date() },
-      remainingUnits: { gt: 0n },
-    },
-    select: { remainingUnits: true },
-  });
-  let committedSellUnits = 0n;
-  for (const ad of activeSellAds) {
-    const adFee = (ad.remainingUnits * BigInt(cfg.sellerFeeBps) + 5_000n) / 10_000n;
-    committedSellUnits += ad.remainingUnits + adFee;
-  }
-  const withdrawableUnits =
-    balances.availableUnits > committedSellUnits ? balances.availableUnits - committedSellUnits : 0n;
-  if (withdrawableUnits < requestedUnits) {
-    throw new ApiError(
-      422,
-      committedSellUnits > 0n ? 'SELL_AD_COMMITMENT' : 'INSUFFICIENT_BALANCE',
-      committedSellUnits > 0n
-        ? `Only ${formatUsdt(withdrawableUnits, 2)} USDT is free to withdraw (${formatUsdt(committedSellUnits, 2)} USDT is backing your active Sell ads)`
-        : `Need ${formatUsdt(requestedUnits, 2)} USDT, have ${formatUsdt(balances.availableUnits, 2)} USDT`
-    );
-  }
-
   const txResult = await prisma.$transaction(async (tx) => {
+    // Lock user ledger rows in deterministic order to eliminate concurrent double-withdraw / daily-limit races
+    const lockedAccts = await lockLedgerAccountsInOrder(tx, [
+      userAccountKey(params.userId, 'AVAILABLE'),
+      userAccountKey(params.userId, 'RESERVED'),
+    ]);
+    const availUnits = lockedAccts.get(userAccountKey(params.userId, 'AVAILABLE'))?.balanceUnits ?? 0n;
+
+    const legacySellAds = await tx.bid.findMany({
+      where: {
+        buyerId: params.userId,
+        side: 'SELL',
+        status: 'ACTIVE',
+        lockedPrincipalUnits: 0n,
+        expiresAt: { gt: new Date() },
+        remainingUnits: { gt: 0n },
+      },
+      select: { remainingUnits: true },
+    });
+    let committedSellUnits = 0n;
+    for (const ad of legacySellAds) {
+      const adFee = (ad.remainingUnits * BigInt(cfg.sellerFeeBps) + 5_000n) / 10_000n;
+      committedSellUnits += ad.remainingUnits + adFee;
+    }
+    const withdrawableUnits = availUnits > committedSellUnits ? availUnits - committedSellUnits : 0n;
+    if (withdrawableUnits < requestedUnits) {
+      throw new ApiError(
+        422,
+        committedSellUnits > 0n ? 'SELL_AD_COMMITMENT' : 'INSUFFICIENT_BALANCE',
+        committedSellUnits > 0n
+          ? `Only ${formatUsdt(withdrawableUnits, 2)} USDT is free to withdraw (${formatUsdt(committedSellUnits, 2)} USDT is backing your active Sell ads)`
+          : `Need ${formatUsdt(requestedUnits, 2)} USDT, have ${formatUsdt(availUnits, 2)} USDT`
+      );
+    }
+
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+    const recentHourCount = await tx.withdrawalRequest.count({
+      where: { userId: params.userId, createdAt: { gte: oneHourAgo }, status: { notIn: ['FAILED', 'CANCELLED'] } },
+    });
+    if (recentHourCount >= 5) {
+      throw new ApiError(429, 'WITHDRAWAL_RATE_LIMITED', 'Maximum 5 withdrawal requests per hour. Try again shortly.');
+    }
+
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const dailyRows = await tx.withdrawalRequest.findMany({
+      where: { userId: params.userId, createdAt: { gte: oneDayAgo }, status: { notIn: ['FAILED', 'CANCELLED'] } },
+      select: { requestedUnits: true },
+    });
+    const usedTodayUnits = dailyRows.reduce((acc, r) => acc + r.requestedUnits, 0n);
+    if (usedTodayUnits + requestedUnits > dailyLimitUnits) {
+      const remaining = dailyLimitUnits > usedTodayUnits ? dailyLimitUnits - usedTodayUnits : 0n;
+      throw new ApiError(
+        422,
+        'DAILY_WITHDRAWAL_LIMIT_EXCEEDED',
+        `24h withdrawal limit is ${formatUsdt(dailyLimitUnits, 2)} USDT. Remaining today: ${formatUsdt(remaining, 2)} USDT.`
+      );
+    }
+
     await consumeVerifiedChallenge(tx, {
       userId: params.userId,
       challengeId: params.challengeId,
@@ -500,7 +704,7 @@ export async function createWithdrawalService(params: {
       operationKey: `withdrawal-reserve:${wd.id}`,
       withdrawalId: wd.id,
       kind: 'WITHDRAWAL_RESERVATION',
-      description: `Reserve ${formatUsdt(requestedUnits, 2)} USDT for ${publicRef}`,
+      description: `Reserve ${formatUsdt(requestedUnits, 2)} USDT for ${publicRef} (fee ${formatUsdt(feeUnits, 2)} USDT)`,
       createdByActor: params.userId,
       postings: [
         { ownerKey: userAccountKey(params.userId, 'AVAILABLE'), signedUnits: -requestedUnits },
@@ -523,7 +727,7 @@ export async function createWithdrawalService(params: {
       action: 'WITHDRAWAL_REQUESTED',
       targetType: 'WithdrawalRequest',
       targetId: wd.id,
-      metadata: { publicRef, requestedUnits: requestedUnits.toString() },
+      metadata: { publicRef, requestedUnits: requestedUnits.toString(), feeUnits: feeUnits.toString() },
     });
 
     return { withdrawal: wd, outboxId: outbox.id };

@@ -165,6 +165,96 @@ export async function inspectTronAddressOnChain(address: string): Promise<{
 // Keccak-256 hash of "Transfer(address,address,uint256)" without 0x prefix
 const TRC20_TRANSFER_TOPIC = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 
+export function getActiveUsdtContract(): string {
+  return env.TRON_NETWORK === 'nile' ? TRON_USDT_NILE : TRON_USDT_MAINNET;
+}
+
+export async function getTronWalletBalances(address: string): Promise<{
+  checked: boolean;
+  network: string;
+  usdtBalance: string;
+  trxBalance: string;
+  error?: string;
+}> {
+  if (!isValidTronAddress(address)) {
+    return { checked: false, network: env.TRON_NETWORK, usdtBalance: '0.00', trxBalance: '0.00', error: 'Invalid address' };
+  }
+  const contract = getActiveUsdtContract();
+  try {
+    const data = await tronGridFetch<{
+      data?: Array<{
+        balance?: number;
+        trc20?: Array<Record<string, string>>;
+      }>;
+    }>(`/v1/accounts/${encodeURIComponent(address)}`, { method: 'GET' });
+    const acct = data.data?.[0];
+    if (!acct) {
+      return { checked: true, network: env.TRON_NETWORK, usdtBalance: '0.00', trxBalance: '0.00' };
+    }
+    const trxSun = BigInt(acct.balance ?? 0);
+    let usdtRaw = 0n;
+    for (const entry of acct.trc20 ?? []) {
+      const val = entry[contract];
+      if (val && /^\d+$/.test(val)) {
+        usdtRaw = BigInt(val);
+        break;
+      }
+    }
+    const fmt = (raw: bigint, dec: number) => {
+      const factor = 10n ** BigInt(dec);
+      const whole = raw / factor;
+      const frac = (raw % factor).toString().padStart(dec, '0').slice(0, 2);
+      return `${whole}.${frac}`;
+    };
+    return {
+      checked: true,
+      network: env.TRON_NETWORK,
+      usdtBalance: fmt(usdtRaw, 6),
+      trxBalance: fmt(trxSun, 6),
+    };
+  } catch (err) {
+    return {
+      checked: false,
+      network: env.TRON_NETWORK,
+      usdtBalance: '0.00',
+      trxBalance: '0.00',
+      error: err instanceof Error ? err.message : 'TronGrid lookup failed',
+    };
+  }
+}
+
+export async function getTronTxReceiptStatus(txHash: string): Promise<{
+  mined: boolean;
+  succeeded: boolean;
+  failed: boolean;
+  result: string;
+  confirmations: number;
+}> {
+  const txInfo = await tronGridFetch<{
+    id?: string;
+    blockNumber?: number;
+    receipt?: { result?: string };
+  }>('/walletsolidity/gettransactioninfobyid', {
+    method: 'POST',
+    body: JSON.stringify({ value: txHash.trim() }),
+  });
+
+  if (!txInfo || !txInfo.blockNumber) {
+    return { mined: false, succeeded: false, failed: false, result: 'PENDING', confirmations: 0 };
+  }
+
+  const nowBlock = await tronGridFetch<{ block_header?: { raw_data?: { number?: number } } }>(
+    '/walletsolidity/getnowblock',
+    { method: 'POST', body: '{}' }
+  );
+  const head = nowBlock.block_header?.raw_data?.number ?? txInfo.blockNumber;
+  const confirmations = Math.max(1, head - txInfo.blockNumber + 1);
+  const result = String(txInfo.receipt?.result ?? 'SUCCESS').toUpperCase();
+  const succeeded = result === 'SUCCESS';
+  const failed = !succeeded;
+  return { mined: true, succeeded, failed, result, confirmations };
+}
+
 export async function verifyTronTrc20TransactionOnChain(params: {
   txHash: string;
   expectedToAddress: string;

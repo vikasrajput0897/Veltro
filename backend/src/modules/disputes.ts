@@ -6,6 +6,7 @@ import { env } from '../config/env.js';
 import { ApiError } from '../http/errors.js';
 import { custodyPartner } from './custody.js';
 import { createNotification, recordAuditLog } from './audit.js';
+import { appendOrderEvent } from './order-events.js';
 import { processOutboxEventById } from './outbox.js';
 import { decryptBuffer, encryptBuffer, generateOpaqueRef, sha256Hex } from '../security/crypto.js';
 import { getEncryptedEvidenceObject, putEncryptedEvidenceObject, scanBufferWithClamAV } from './storage.js';
@@ -44,8 +45,12 @@ export async function openDisputeService(params: {
       throw new ApiError(403, 'FORBIDDEN', 'Only order participants can open a dispute');
     }
 
-    const isCompleted = order.state === 'COMPLETED';
-    if (['AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING'].includes(order.state)) {
+    // PRD Page 15 Race Rule:
+    // If release or unlock ALREADY committed (RELEASE_PENDING / UNLOCK_PENDING / COMPLETED / CANCELLED / LOCK_FAILED),
+    // record a linked complaint for investigation WITHOUT mutating order state or dispatching the opposite disposition!
+    const alreadyCommitted = ['RELEASE_PENDING', 'UNLOCK_PENDING', 'COMPLETED', 'CANCELLED', 'LOCK_FAILED'].includes(order.state);
+
+    if (['AWAITING_PAYMENT', 'PAYMENT_REVIEW', 'PAID_CLAIMED'].includes(order.state)) {
       await tx.order.update({
         where: { id: order.id },
         data: { state: 'DISPUTED', frozenByDispute: true, version: { increment: 1 } },
@@ -54,10 +59,25 @@ export async function openDisputeService(params: {
         where: { kind: 'EXPIRE_ORDER', payloadRef: order.id, status: { in: ['PENDING', 'FAILED'] } },
         data: { status: 'COMPLETED', processedAt: new Date(), lastError: 'Paused due to dispute' },
       });
+      // Invalidate any pending release authorization challenges for this order (PRD Page 14)
+      await tx.authChallenge.updateMany({
+        where: { orderId: order.id, status: { in: ['PENDING', 'VERIFIED'] } },
+        data: { status: 'EXPIRED' },
+      });
     }
 
-    const priority = params.reason === 'SUSPECTED_FRAUD' || params.reason === 'NAME_MISMATCH' ? 1 : 2;
+    const priority =
+      params.reason === 'SUSPECTED_FRAUD' ||
+      params.reason === 'NAME_MISMATCH' ||
+      params.reason === 'PAID_UNRELEASED'
+        ? 1
+        : 2;
     const riskScore = params.reason === 'SUSPECTED_FRAUD' ? 85 : params.reason === 'NAME_MISMATCH' ? 65 : 40;
+
+    // PRD Page 19: Pilot targets 15 min acknowledge + updates every 4 hours
+    const now = Date.now();
+    const responseDeadline = new Date(now + 15 * 60_000);
+    const nextUpdateAt = new Date(now + 4 * 60 * 60_000);
 
     const dispute = await tx.disputeCase.create({
       data: {
@@ -67,11 +87,12 @@ export async function openDisputeService(params: {
         reason: params.reason,
         narrative: params.narrative.trim(),
         reference: params.reference?.trim() || null,
-        isLinkedIncident: isCompleted,
+        isLinkedIncident: alreadyCommitted,
         priority,
         riskScore,
         amountPaise: order.expectedPaise,
-        responseDeadline: new Date(Date.now() + 30 * 60_000),
+        responseDeadline,
+        nextUpdateAt,
       },
     });
 
@@ -82,21 +103,23 @@ export async function openDisputeService(params: {
       });
     }
 
-    await tx.orderMessage.create({
-      data: {
-        orderId: order.id,
-        senderRole: 'SYSTEM',
-        body: isCompleted
-          ? `Linked incident ${dispute.caseRef} opened for completed order (${params.reason}). Settlement history remains intact.`
-          : `Dispute ${dispute.caseRef} opened (${params.reason}). Assets frozen for review.`,
-      },
+    await appendOrderEvent(tx, {
+      orderId: order.id,
+      actorId: params.actorUserId,
+      actorRole: 'SYSTEM',
+      eventType: alreadyCommitted ? 'LINKED_CASE_OPENED' : 'DISPUTE_OPENED',
+      body: alreadyCommitted
+        ? `Case ${dispute.caseRef} is open for investigation (${params.reason}). The committed order state (${order.state}) remains unchanged. Next update by ${nextUpdateAt.toISOString()}.`
+        : `Case ${dispute.caseRef} is open (${params.reason}). Your USDT remains on hold. We need the bank record for this payment. Next update by ${nextUpdateAt.toISOString()}.`,
+      metadata: { caseRef: dispute.caseRef, nextUpdateAt: nextUpdateAt.toISOString() },
+      mirrorToMessage: true,
     });
 
     const counterpartyId = order.buyerId === params.actorUserId ? order.sellerId : order.buyerId;
     await createNotification(tx, {
       userId: counterpartyId,
-      title: `Dispute opened on ${order.publicOrderId}`,
-      body: `Case ${dispute.caseRef} (${params.reason}) queued for review.`,
+      title: `Case ${dispute.caseRef} opened on ${order.publicOrderId}`,
+      body: `${params.reason} — queued for review.`,
       deepLink: `/orders/${order.id}`,
       category: 'DISPUTE',
     });
@@ -105,7 +128,7 @@ export async function openDisputeService(params: {
       requestId: params.requestId,
       actorRole: 'MEMBER',
       actorId: params.actorUserId,
-      action: isCompleted ? 'LINKED_INCIDENT_OPENED' : 'DISPUTE_OPENED',
+      action: alreadyCommitted ? 'LINKED_INCIDENT_OPENED' : 'DISPUTE_OPENED',
       targetType: 'DisputeCase',
       targetId: dispute.id,
       reason: params.reason,
@@ -121,6 +144,7 @@ export async function uploadEncryptedEvidenceService(params: {
   filename: string;
   mimeType: string;
   buffer: Buffer;
+  visibility?: 'BOTH_PARTIES' | 'STAFF_ONLY';
   requestId: string;
 }) {
   if (!ALLOWED_MIME_TYPES.has(params.mimeType)) {
@@ -157,15 +181,35 @@ export async function uploadEncryptedEvidenceService(params: {
     encryptionIv: ivHex,
     encryptionTag: tagHex,
     scanState,
+    visibility: params.visibility ?? 'BOTH_PARTIES',
   };
 
   let evidence;
   if (env.EVIDENCE_STORAGE_PROVIDER === 'postgres') {
-    // Store metadata and encrypted ciphertext atomically in PostgreSQL (generous timeout for up to 10 MB uploads)
     evidence = await prisma.$transaction(
       async (tx) => {
         const created = await tx.evidenceFile.create({ data: evidenceData });
         await putEncryptedEvidenceObject({ objectKey, ciphertext }, tx);
+        // PRD Page 19: Invalidate pending approval if new evidence arrives
+        if (dispute.status === 'PENDING_APPROVAL') {
+          await tx.disputeCase.update({
+            where: { id: dispute.id },
+            data: {
+              status: 'UNDER_REVIEW',
+              proposedOutcome: null,
+              proposalInvalidatedAt: new Date(),
+              invalidationReason: `New evidence (${created.originalFilename}) uploaded after proposal`,
+            },
+          });
+          await appendOrderEvent(tx, {
+            orderId: dispute.orderId,
+            actorId: params.uploaderUserId,
+            actorRole: 'SYSTEM',
+            eventType: 'CASE_APPROVAL_INVALIDATED',
+            body: `New evidence uploaded for case ${dispute.caseRef}. Pending approval invalidated; reviewer must re-check before decision.`,
+            mirrorToMessage: true,
+          });
+        }
         return created;
       },
       { maxWait: 15_000, timeout: 60_000 }
@@ -173,6 +217,17 @@ export async function uploadEncryptedEvidenceService(params: {
   } else {
     await putEncryptedEvidenceObject({ objectKey, ciphertext });
     evidence = await prisma.evidenceFile.create({ data: evidenceData });
+    if (dispute.status === 'PENDING_APPROVAL') {
+      await prisma.disputeCase.update({
+        where: { id: dispute.id },
+        data: {
+          status: 'UNDER_REVIEW',
+          proposedOutcome: null,
+          proposalInvalidatedAt: new Date(),
+          invalidationReason: `New evidence (${evidence.originalFilename}) uploaded after proposal`,
+        },
+      });
+    }
   }
 
   await recordAuditLog(prisma, {
@@ -209,11 +264,23 @@ export async function downloadEvidenceService(params: {
     if (order.buyerId !== params.actorId && order.sellerId !== params.actorId) {
       throw new ApiError(403, 'FORBIDDEN', 'Unrelated members cannot fetch case files');
     }
+    if (evidence.visibility === 'STAFF_ONLY' && evidence.uploaderId !== params.actorId) {
+      throw new ApiError(403, 'FORBIDDEN', 'This evidence file is restricted to uploader and reviewers');
+    }
   }
 
   if (evidence.scanState === 'QUARANTINED') {
     throw new ApiError(403, 'EVIDENCE_QUARANTINED', 'File failed security scan');
   }
+
+  await prisma.evidenceAccessLog.create({
+    data: {
+      evidenceId: evidence.id,
+      actorId: params.actorId,
+      actorRole: params.actorRole,
+      action: 'DOWNLOAD',
+    },
+  });
 
   const ciphertext = await getEncryptedEvidenceObject(evidence.objectKey);
   return {
@@ -246,7 +313,7 @@ export async function uploadPaymentProofService(params: {
   if (order.buyerId !== params.uploaderUserId) {
     throw new ApiError(403, 'FORBIDDEN', 'Only the buyer can upload payment proof for this order');
   }
-  if (!['AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'DISPUTED'].includes(order.state)) {
+  if (!['AWAITING_PAYMENT', 'PAYMENT_REVIEW', 'PAID_CLAIMED', 'DISPUTED'].includes(order.state)) {
     throw new ApiError(409, 'INVALID_STATE_FOR_PROOF', `Cannot upload payment proof in state ${order.state}`);
   }
 
@@ -280,18 +347,21 @@ export async function uploadPaymentProofService(params: {
     },
   });
 
-  await prisma.orderMessage.create({
-    data: {
+  await prisma.$transaction(async (tx) => {
+    await appendOrderEvent(tx, {
       orderId: order.id,
-      senderRole: 'SYSTEM',
-      body: `Buyer attached payment proof "${safeFilename}" (${scanState}). Evidence only—verify credit directly in your bank account.`,
-    },
+      actorId: params.uploaderUserId,
+      actorRole: 'SYSTEM',
+      eventType: 'PAYMENT_PROOF_UPLOADED',
+      body: `Buyer attached payment proof "${safeFilename}" (${scanState}). A screenshot or receipt cannot authorize release—check your own bank record.`,
+      mirrorToMessage: true,
+    });
   });
 
   await createNotification(prisma, {
     userId: order.sellerId,
     title: `Payment proof uploaded on ${order.publicOrderId}`,
-    body: `Buyer shared "${safeFilename}". Verify credit in your bank statement before releasing USDT.`,
+    body: `Buyer shared "${safeFilename}". Verify posted credit directly in your banking app.`,
     deepLink: `/orders/${order.id}`,
     category: 'ORDER',
   });
@@ -334,6 +404,15 @@ export async function downloadPaymentProofService(params: {
     throw new ApiError(403, 'EVIDENCE_QUARANTINED', 'File failed security scan');
   }
 
+  await prisma.evidenceAccessLog.create({
+    data: {
+      paymentProofId: proof.id,
+      actorId: params.actorId,
+      actorRole: params.actorRole,
+      action: 'DOWNLOAD',
+    },
+  });
+
   return {
     filename: proof.originalFilename,
     mimeType: proof.mimeType,
@@ -363,6 +442,7 @@ export async function proposeCaseOutcomeService(params: {
       proposedNotes: params.notes.trim(),
       reviewerId: params.reviewerId,
       reviewedAt: new Date(),
+      nextUpdateAt: new Date(Date.now() + 4 * 60 * 60_000),
     },
   });
 
@@ -398,15 +478,31 @@ export async function approveCaseOutcomeService(params: {
       throw new ApiError(
         403,
         'SELF_APPROVAL_FORBIDDEN',
-        'Dual control enforced: a resolver cannot approve their own decision'
+        'Dual control enforced: a reviewer cannot approve their own decision'
       );
     }
 
     await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${dispute.orderId} FOR UPDATE`;
-    const order = await tx.order.findUnique({ where: { id: dispute.orderId } });
+    const order = await tx.order.findUnique({
+      where: { id: dispute.orderId },
+      include: {
+        buyer: { include: { riskHolds: { where: { status: 'ACTIVE' } } } },
+        seller: { include: { riskHolds: { where: { status: 'ACTIVE' } } } },
+      },
+    });
     if (!order) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Order not found');
     if (order.version !== params.expectedOrderVersion) {
       throw new ApiError(409, 'STATE_CHANGED', 'Order version changed; refresh before approving');
+    }
+
+    // PRD Page 15: A risk freeze overrides any decision until cleared
+    if (
+      order.seller.riskTier === 'FROZEN' ||
+      order.buyer.riskTier === 'FROZEN' ||
+      order.seller.riskHolds.some((h) => h.scope === 'ALL') ||
+      order.buyer.riskHolds.some((h) => h.scope === 'ALL')
+    ) {
+      throw new ApiError(409, 'RISK_FREEZE_ACTIVE', 'A risk freeze overrides case decisions until cleared');
     }
 
     if (order.holdPartnerRef) {
@@ -414,9 +510,9 @@ export async function approveCaseOutcomeService(params: {
     }
 
     let outboxId: string | null = null;
-    const appealInstructions = `To appeal within 7 days, contact Support referencing ${dispute.caseRef}.`;
+    const appealInstructions = `To request review within 7 days, contact Support referencing ${dispute.caseRef}.`;
 
-    if (dispute.isLinkedIncident || order.state === 'COMPLETED') {
+    if (dispute.isLinkedIncident || ['COMPLETED', 'CANCELLED', 'RELEASE_PENDING', 'UNLOCK_PENDING'].includes(order.state)) {
       await tx.disputeCase.update({
         where: { id: dispute.id },
         data: {
@@ -431,7 +527,7 @@ export async function approveCaseOutcomeService(params: {
     } else if (dispute.proposedOutcome === 'RELEASE') {
       await tx.order.update({
         where: { id: order.id },
-        data: { state: 'RELEASING', frozenByDispute: false, version: { increment: 1 } },
+        data: { state: 'RELEASE_PENDING', frozenByDispute: false, version: { increment: 1 } },
       });
       const outbox = await tx.outboxEvent.create({
         data: {
@@ -453,10 +549,11 @@ export async function approveCaseOutcomeService(params: {
         },
       });
     } else if (dispute.proposedOutcome === 'UNLOCK') {
+      // PRD Page 15: Move to UNLOCK_PENDING; CANCELLED only after confirmed provider success
       await tx.order.update({
         where: { id: order.id },
         data: {
-          state: 'CANCELLED',
+          state: 'UNLOCK_PENDING',
           cancelReason: `Dispute resolved: unlock (${dispute.caseRef})`,
           frozenByDispute: false,
           version: { increment: 1 },
@@ -483,12 +580,13 @@ export async function approveCaseOutcomeService(params: {
       });
     }
 
-    await tx.orderMessage.create({
-      data: {
-        orderId: order.id,
-        senderRole: 'SYSTEM',
-        body: `Case ${dispute.caseRef} approved (${dispute.proposedOutcome}): ${params.resolutionSummary.trim()}`,
-      },
+    await appendOrderEvent(tx, {
+      orderId: order.id,
+      actorId: params.approverId,
+      actorRole: 'SYSTEM',
+      eventType: 'CASE_DECISION_APPROVED',
+      body: `Case ${dispute.caseRef} approved (${dispute.proposedOutcome}): ${params.resolutionSummary.trim()}`,
+      mirrorToMessage: true,
     });
 
     await recordAuditLog(tx, {

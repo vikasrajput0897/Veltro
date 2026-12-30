@@ -3,7 +3,7 @@ import { createRemoteJWKSet, compactVerify, importPKCS8, SignJWT } from 'jose';
 import { prisma } from '../db/prisma.js';
 import { env } from '../config/env.js';
 import { generateOpaqueRef, verifyHmacSha256 } from '../security/crypto.js';
-import { deriveValidTronAddressFromSeed, isValidTronAddress } from './tron.js';
+import { deriveValidTronAddressFromSeed, getActiveUsdtContract, isValidTronAddress } from './tron.js';
 
 export { isValidTronAddress };
 
@@ -367,6 +367,84 @@ export const custodyPartner = {
 
   async dispatchWithdrawal(params: { withdrawalId: string; toAddress: string; netUnits: bigint }) {
     const amountStr = (Number(params.netUnits) / 1_000_000).toFixed(6);
+
+    if (env.CUSTODY_PROVIDER === 'tronweb') {
+      const rawKey = env.TRON_PRIVATE_KEY.trim().replace(/^0x/i, '');
+      if (!/^[0-9a-fA-F]{64}$/.test(rawKey)) {
+        const err = new Error('TRON_PRIVATE_KEY must be a 64-character hex private key (never a seed phrase)');
+        err.name = 'PermanentWithdrawError';
+        throw err;
+      }
+
+      const tronWebMod = (await import('tronweb')) as unknown as {
+        TronWeb?: new (opts: Record<string, unknown>) => {
+          defaultAddress: { base58?: string };
+          trx: { getBalance: (addr: string) => Promise<number> };
+          contract: () => {
+            at: (addr: string) => Promise<{
+              balanceOf: (addr: string) => { call: () => Promise<unknown> };
+              transfer: (to: string, amount: string) => {
+                send: (opts: { feeLimit: number }) => Promise<string>;
+              };
+            }>;
+          };
+        };
+        default?: { TronWeb?: unknown } | (new (opts: Record<string, unknown>) => unknown);
+      };
+      const TronWebCtor =
+        tronWebMod.TronWeb ??
+        (tronWebMod.default && typeof tronWebMod.default === 'object' && 'TronWeb' in tronWebMod.default
+          ? (tronWebMod.default.TronWeb as typeof tronWebMod.TronWeb)
+          : (tronWebMod.default as typeof tronWebMod.TronWeb));
+      if (!TronWebCtor) {
+        throw new Error('Failed to load TronWeb constructor');
+      }
+
+      const headers: Record<string, string> = {};
+      if (env.TRONGRID_API_KEY) headers['TRON-PRO-API-KEY'] = env.TRONGRID_API_KEY;
+      const tronWeb = new TronWebCtor({
+        fullHost: env.TRONGRID_API_URL.replace(/\/$/, ''),
+        headers,
+        privateKey: rawKey,
+      });
+
+      const fromAddress = tronWeb.defaultAddress.base58 ?? '';
+      if (!fromAddress || !isValidTronAddress(fromAddress)) {
+        const err = new Error('Derived TRON hot-wallet address is invalid');
+        err.name = 'PermanentWithdrawError';
+        throw err;
+      }
+      if (env.APP_TREASURY_ADDRESS && fromAddress !== env.APP_TREASURY_ADDRESS) {
+        const err = new Error('Hot-wallet private key does not match APP_TREASURY_ADDRESS');
+        err.name = 'PermanentWithdrawError';
+        throw err;
+      }
+
+      const trxSun = BigInt(await tronWeb.trx.getBalance(fromAddress));
+      if (trxSun < 10_000_000n) {
+        const err = new Error('Insufficient TRX gas balance in payout wallet (keep at least 10-30 TRX)');
+        err.name = 'PermanentWithdrawError';
+        throw err;
+      }
+
+      const usdtContract = await tronWeb.contract().at(getActiveUsdtContract());
+      const rawBal = await usdtContract.balanceOf(fromAddress).call();
+      const hotUsdtUnits = BigInt(String(rawBal));
+      if (hotUsdtUnits < params.netUnits) {
+        const err = new Error('Insufficient USDT liquidity in payout wallet');
+        err.name = 'PermanentWithdrawError';
+        throw err;
+      }
+
+      const txHash = await usdtContract.transfer(params.toAddress, params.netUnits.toString()).send({
+        feeLimit: Number.isFinite(env.TRON_FEE_LIMIT_SUN) && env.TRON_FEE_LIMIT_SUN > 0 ? env.TRON_FEE_LIMIT_SUN : 40_000_000,
+      });
+      return {
+        partnerRef: txHash,
+        txHash,
+        status: 'BROADCAST' as const,
+      };
+    }
 
     if (env.CUSTODY_PROVIDER === 'fireblocks') {
       if (!env.FIREBLOCKS_VAULT_ACCOUNT_ID) {

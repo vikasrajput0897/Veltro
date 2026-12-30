@@ -1,8 +1,8 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { Suspense, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { z } from 'zod';
 import {
@@ -22,8 +22,17 @@ const loginFormSchema = z.object({
   password: z.string().min(1, 'Password is required'),
 });
 
-export default function LoginPage() {
+function safeReturnTo(raw: string | null): string {
+  if (raw && raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/\\')) {
+    return raw;
+  }
+  return '/buy';
+}
+
+function LoginContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const returnTo = safeReturnTo(searchParams.get('returnTo'));
   const queryClient = useQueryClient();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -74,7 +83,7 @@ export default function LoginPage() {
         router.push('/ops');
       } else {
         void queryClient.invalidateQueries({ queryKey: ['member'] });
-        router.push('/home');
+        router.push(returnTo);
       }
     },
   });
@@ -256,16 +265,6 @@ export default function LoginPage() {
                     >
                       Password
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRecoveryMode('start');
-                        setFormErr(null);
-                      }}
-                      className="min-h-[44px] px-1 text-xs font-medium text-emerald-400 hover:text-emerald-300"
-                    >
-                      Forgot password?
-                    </button>
                   </div>
                   <div className="relative">
                     <input
@@ -314,8 +313,8 @@ export default function LoginPage() {
                   Reset Your Password
                 </div>
                 <input
-                  type="text"
-                  placeholder="Registered Email or Phone"
+                  type="email"
+                  placeholder="Registered Email Address"
                   value={recId}
                   onChange={(e) => setRecId(e.target.value)}
                   required
@@ -347,7 +346,7 @@ export default function LoginPage() {
                 <div className="font-semibold text-slate-100">Confirm Recovery Code</div>
                 <input
                   type="text"
-                  placeholder="6-digit Verification Code"
+                  placeholder="6-digit Email Verification Code"
                   value={recCode}
                   onChange={(e) => setRecCode(e.target.value)}
                   required
@@ -389,7 +388,10 @@ export default function LoginPage() {
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-brand-muted">
             <span>
               New to Veltro?{' '}
-              <Link href="/register" className="font-medium text-emerald-400 hover:text-emerald-300">
+              <Link
+                href={returnTo !== '/buy' ? `/register?returnTo=${encodeURIComponent(returnTo)}` : '/register'}
+                className="font-medium text-emerald-400 hover:text-emerald-300"
+              >
                 Create account
               </Link>
             </span>
@@ -400,5 +402,13 @@ export default function LoginPage() {
         </div>
       </main>
     </div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense fallback={<div className="p-8 text-center text-brand-muted">Loading sign in...</div>}>
+      <LoginContent />
+    </Suspense>
   );
 }

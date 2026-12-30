@@ -54,28 +54,33 @@ enum PaymentMethodStatus {
 }
 
 enum BidStatus {
+  DRAFT
   ACTIVE
   PAUSED
+  EXHAUSTED
+  ARCHIVED
   CLOSED
   EXPIRED
 }
 
 enum OrderState {
-  RESERVING
+  LOCK_PENDING
+  LOCK_FAILED
   AWAITING_PAYMENT
-  PAYMENT_REPORTED
-  RELEASING
+  PAYMENT_REVIEW
+  PAID_CLAIMED
+  RELEASE_PENDING
+  UNLOCK_PENDING
+  DISPUTED
   COMPLETED
   CANCELLED
-  EXPIRED
-  DISPUTED
-  FAILED
 }
 
 enum DisputeReason {
   MISSING_CREDIT
   WRONG_AMOUNT
   NAME_MISMATCH
+  PAID_UNRELEASED
   LATE_TRANSFER
   SUSPECTED_FRAUD
   OTHER
@@ -195,6 +200,8 @@ model User {
   phoneVerified       Boolean       @default(false)
   passwordHash        String
   displayName         String
+  publicAlias         String?
+  merchantVerificationScope String?
   role                UserRole      @default(MEMBER)
   status              AccountStatus @default(ACTIVE)
   riskTier            RiskTier      @default(LOW)
@@ -240,6 +247,8 @@ model User {
   approvedConfigs     PlatformConfig[] @relation("ConfigApprover")
   resolvedExceptions  TreasuryException[]
   bankVerifySessions  BankVerificationSession[]
+  blocksInitiated     UserBlock[]    @relation("BlocksInitiated")
+  blocksReceived      UserBlock[]    @relation("BlocksReceived")
 }
 
 model AuthSession {
@@ -360,13 +369,20 @@ model Bid {
   rate              Decimal           @db.Decimal(18, 4)
   minPaise          BigInt
   maxPaise          BigInt
-  totalUnits        BigInt
-  remainingUnits    BigInt
-  paymentMethodId   String
-  paymentMethodType PaymentMethodType
-  paymentWindowMin  Int               @default(15)
-  status            BidStatus         @default(ACTIVE)
-  version           Int               @default(1)
+  totalUnits           BigInt
+  remainingUnits       BigInt
+  reservedUnits        BigInt            @default(0)
+  consumedUnits        BigInt            @default(0)
+  lockedPrincipalUnits BigInt            @default(0)
+  lockedFeeUnits       BigInt            @default(0)
+  paymentMethodId      String
+  paymentMethodType    PaymentMethodType
+  paymentWindowMin     Int               @default(15)
+  openingHoursJson     Json?
+  terms                String?
+  availableNow         Boolean           @default(true)
+  status               BidStatus         @default(ACTIVE)
+  version              Int               @default(1)
   expiresAt         DateTime
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt
@@ -395,6 +411,9 @@ model Quote {
   expectedPaise    BigInt
   feeConfigVersion Int       @default(1)
   taxConfigVersion Int       @default(1)
+  sellerMethodId   String?
+  consentVersion   String?
+  netEffectiveRate Decimal?  @db.Decimal(18, 4)
   expiresAt        DateTime
   usedAt           DateTime?
   createdAt        DateTime  @default(now())
@@ -419,7 +438,7 @@ model Order {
   sellerMethodVersion Int
   buyerMethodId       String
   buyerMethodVersion  Int
-  state               OrderState @default(RESERVING)
+  state               OrderState @default(LOCK_PENDING)
   rate                Decimal    @db.Decimal(18, 4)
   quantityUnits       BigInt
   feeUnits            BigInt
@@ -428,13 +447,20 @@ model Order {
   withholdingPaise    BigInt
   expectedPaise       BigInt
   deadline            DateTime?
+  holdConfirmedAt     DateTime?
   holdPartnerRef      String?    @unique
   releasePartnerRef   String?    @unique
   paidReportedAt      DateTime?
   completedAt         DateTime?
   cancelledAt         DateTime?
   cancelReason        String?
+  cancelFault         String?
+  paymentReviewReason String?
+  noPaymentCheckNotes String?
+  noPaymentCheckedById String?
+  noPaymentCheckedAt  DateTime?
   frozenByDispute     Boolean    @default(false)
+  nextSequence        Int        @default(0)
   version             Int        @default(1)
   snapshotJson        Json
   createdAt           DateTime   @default(now())
@@ -449,6 +475,8 @@ model Order {
   paymentClaim PaymentClaim?
   paymentProofs PaymentProof[]
   messages     OrderMessage[]
+  events       OrderEvent[]
+  operations   Operation[]
   disputes     DisputeCase[]
   journals     Journal[]
 
@@ -458,15 +486,17 @@ model Order {
 }
 
 model PaymentClaim {
-  id           String   @id @default(cuid())
-  orderId      String   @unique
-  buyerId      String
-  bankRef      String   // AES-256-GCM encrypted
-  bankRefHash  String
-  bankRefMask  String
-  paymentRail  String
-  claimedPaise BigInt
-  reportedAt   DateTime @default(now())
+  id              String   @id @default(cuid())
+  orderId         String   @unique
+  buyerId         String
+  payerMethodId   String?
+  sentDeclaration Boolean  @default(false)
+  bankRef         String   // AES-256-GCM encrypted
+  bankRefHash     String
+  bankRefMask     String
+  paymentRail     String
+  claimedPaise    BigInt
+  reportedAt      DateTime @default(now())
 
   order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
   buyer User  @relation(fields: [buyerId], references: [id])
@@ -484,14 +514,17 @@ model DisputeCase {
   priority           Int           @default(2)
   riskScore          Int           @default(30)
   amountPaise        BigInt
-  isLinkedIncident   Boolean       @default(false)
-  responseDeadline   DateTime
-  escalatedAt        DateTime?
-  reviewerId         String?
-  proposedOutcome    String?
-  proposedNotes      String?
-  reviewedAt         DateTime?
-  approverId         String?
+  isLinkedIncident      Boolean       @default(false)
+  responseDeadline      DateTime
+  nextUpdateAt          DateTime?
+  escalatedAt           DateTime?
+  reviewerId            String?
+  proposedOutcome       String?
+  proposedNotes         String?
+  reviewedAt            DateTime?
+  proposalInvalidatedAt DateTime?
+  invalidationReason    String?
+  approverId            String?
   outcome            String?
   resolutionSummary  String?
   appealInstructions String?
@@ -519,13 +552,15 @@ model EvidenceFile {
   encryptionTag    String
   sha256           String
   scanState        EvidenceScanState @default(PENDING_SCAN)
+  visibility       String            @default("BOTH_PARTIES")
   mimeType         String
   sizeBytes        Int
   createdAt        DateTime          @default(now())
 
-  disputeCase  DisputeCase   @relation(fields: [caseId], references: [id], onDelete: Cascade)
-  uploader     User          @relation(fields: [uploaderId], references: [id])
+  disputeCase  DisputeCase         @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  uploader     User                @relation(fields: [uploaderId], references: [id])
   evidenceBlob EvidenceBlob?
+  accessLogs   EvidenceAccessLog[]
 
   @@index([caseId])
 }
@@ -554,10 +589,92 @@ model PaymentProof {
   ciphertext       Bytes
   createdAt        DateTime          @default(now())
 
-  order    Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  uploader User  @relation(fields: [uploaderId], references: [id])
+  order      Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  uploader   User                @relation(fields: [uploaderId], references: [id])
+  accessLogs EvidenceAccessLog[]
 
   @@index([orderId, createdAt])
+}
+
+model OrderEvent {
+  id        String   @id @default(cuid())
+  orderId   String
+  sequence  Int
+  actorId   String?
+  actorRole String
+  eventType String
+  body      String?
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@unique([orderId, sequence])
+  @@index([orderId, sequence])
+}
+
+model Operation {
+  id           String   @id @default(cuid())
+  orderId      String?
+  withdrawalId String?
+  partnerRef   String   @unique
+  kind         String   // HOLD | RELEASE | UNLOCK | WITHDRAW
+  amountUnits  BigInt
+  status       String   // PENDING | CONFIRMED | FAILED
+  lastError    String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  order Order? @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, kind])
+  @@index([withdrawalId])
+}
+
+model EvidenceAccessLog {
+  id             String   @id @default(cuid())
+  evidenceId     String?
+  paymentProofId String?
+  actorId        String
+  actorRole      String
+  action         String   // VIEW | DOWNLOAD | PRESIGNED
+  createdAt      DateTime @default(now())
+
+  evidenceFile EvidenceFile? @relation(fields: [evidenceId], references: [id], onDelete: Cascade)
+  paymentProof PaymentProof? @relation(fields: [paymentProofId], references: [id], onDelete: Cascade)
+
+  @@index([evidenceId, createdAt])
+  @@index([paymentProofId, createdAt])
+}
+
+model UserBlock {
+  id        String   @id @default(cuid())
+  blockerId String
+  blockedId String
+  createdAt DateTime @default(now())
+
+  blocker User @relation("BlocksInitiated", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("BlocksReceived", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@unique([blockerId, blockedId])
+  @@index([blockerId])
+}
+
+model ReconciliationSnapshot {
+  id                 String   @id @default(cuid())
+  asset              String   @default("USDT")
+  kind               String   // SCHEDULED_5M | DAILY_CLOSE | MANUAL
+  custodyTotalUnits  BigInt
+  internalTotalUnits BigInt
+  differenceUnits    BigInt
+  unbalancedJournals Int
+  rebuildMismatches  Int
+  pausedMovements    Boolean  @default(false)
+  ownerRef           String?
+  notes              String?
+  createdAt          DateTime @default(now())
+
+  @@index([kind, createdAt])
 }
 
 model OrderMessage {
@@ -753,7 +870,10 @@ model PlatformConfig {
   enabledNetwork        String       @default("TRON_TRC20")
   tokenContract         String       @default("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")
   enabledPaymentMethods String[]     @default(["UPI", "IMPS", "NEFT"])
+  onboardingPaused      Boolean      @default(false)
   tradingPaused         Boolean      @default(false)
+  depositsPaused        Boolean      @default(false)
+  releasesPaused        Boolean      @default(false)
   withdrawalsPaused     Boolean      @default(false)
   sandboxMode           Boolean      @default(true)
   liveTradingEnabled    Boolean      @default(false)

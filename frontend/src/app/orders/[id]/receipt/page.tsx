@@ -14,9 +14,14 @@ interface ReceiptData {
   rate: string;
   quantity: string;
   seller_fee: string;
+  buyer_fee?: string;
+  net_received_usdt?: string;
+  total_reserved: string;
   withholding_deductions_inr: string;
   expected_inr: string;
   payment_method_type: string;
+  seller_account_mask: string | null;
+  buyer_account_mask: string | null;
   hold_partner_ref: string | null;
   release_partner_ref: string | null;
   final_status: string;
@@ -122,6 +127,26 @@ export default function ReceiptPage() {
                 <dd className="mt-0.5 font-mono text-slate-200 tabular-nums print:text-slate-800">{receipt.seller_fee} USDT</dd>
               </div>
               <div>
+                <dt className="text-xs uppercase tracking-wider text-brand-muted">Buyer Fee (0.50%)</dt>
+                <dd className="mt-0.5 font-mono text-slate-200 tabular-nums print:text-slate-800">{receipt.buyer_fee ?? '0.00'} USDT</dd>
+              </div>
+              <div>
+                <dt className="text-xs uppercase tracking-wider text-brand-muted">Net USDT Received</dt>
+                <dd className="mt-0.5 font-mono font-semibold text-emerald-300 tabular-nums print:text-slate-900">{receipt.net_received_usdt ?? receipt.quantity} USDT</dd>
+              </div>
+              <div>
+                <dt className="text-xs uppercase tracking-wider text-brand-muted">Total Locked</dt>
+                <dd className="mt-0.5 font-mono text-slate-200 tabular-nums print:text-slate-800">{receipt.total_reserved} USDT</dd>
+              </div>
+              <div>
+                <dt className="text-xs uppercase tracking-wider text-brand-muted">Seller Account (Masked)</dt>
+                <dd className="mt-0.5 font-mono text-xs text-slate-200 print:text-slate-800">{receipt.seller_account_mask ?? '—'}</dd>
+              </div>
+              <div>
+                <dt className="text-xs uppercase tracking-wider text-brand-muted">Buyer Account (Masked)</dt>
+                <dd className="mt-0.5 font-mono text-xs text-slate-200 print:text-slate-800">{receipt.buyer_account_mask ?? '—'}</dd>
+              </div>
+              <div>
                 <dt className="text-xs uppercase tracking-wider text-brand-muted">Withholding Deductions</dt>
                 <dd className="mt-0.5 font-mono text-slate-200 tabular-nums print:text-slate-800">₹{receipt.withholding_deductions_inr}</dd>
               </div>
@@ -140,6 +165,11 @@ export default function ReceiptPage() {
                 <dd className="mt-0.5 font-mono text-xs text-slate-300 print:text-slate-700">{receipt.release_partner_ref ?? '—'}</dd>
               </div>
             </dl>
+            <div className="no-print border-t border-brand-border pt-4 text-right">
+              <Link href={`/orders/${params.id}`} className="inline-flex min-h-[44px] items-center rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 text-xs font-semibold text-amber-200 hover:bg-amber-500/20">
+                Report an issue
+              </Link>
+            </div>
           </div>
         )}
       </div>

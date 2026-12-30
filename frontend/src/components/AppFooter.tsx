@@ -9,8 +9,8 @@ export function AppFooter({ variant = 'dark' }: { variant?: 'light' | 'dark' | '
     <footer
       className={
         isOps
-          ? 'border-t border-slate-800/80 bg-brand-ops-navy text-slate-400'
-          : 'border-t border-brand-border bg-[#0C0F14] text-brand-muted'
+          ? 'border-t border-brand-border bg-black text-slate-400'
+          : 'border-t border-brand-border bg-black text-brand-muted'
       }
     >
       <div className="mx-auto max-w-6xl px-4 py-10 lg:px-8">
@@ -43,13 +43,13 @@ export function AppFooter({ variant = 'dark' }: { variant?: 'light' | 'dark' | '
             </div>
             <ul className="space-y-2 text-xs">
               <li>
-                <Link href="/sell" className="transition hover:text-slate-100">
-                  Browse Live Bids (/sell)
+                <Link href="/buy" className="transition hover:text-slate-100">
+                  Buy USDT (P2P Market)
                 </Link>
               </li>
               <li>
-                <Link href="/home" className="transition hover:text-slate-100">
-                  Member Dashboard (/home)
+                <Link href="/sell" className="transition hover:text-slate-100">
+                  Sell USDT (Create Bid · 0.5% Fee)
                 </Link>
               </li>
               <li>

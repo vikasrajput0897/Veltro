@@ -4,9 +4,9 @@ services:
     container_name: veltro-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: veltro
-      POSTGRES_PASSWORD: veltro_dev_password
-      POSTGRES_DB: veltro
+      POSTGRES_USER: ${POSTGRES_USER:-veltro}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-veltro}
     ports:
       - "5432:5432"
     volumes:

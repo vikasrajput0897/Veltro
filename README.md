@@ -21,13 +21,10 @@ A single global `.env` (and `.env.example`) at the repository root configures **
    - Set `SANDBOX_MODE="false"` on `veltro` and add live KYC (`CASHFREE_*`), Bank RPD, and Custody (`CUSTODY_PROVIDER`, `FIREBLOCKS_*` / `CRYPTOAPIS_*`) keys.
    - Sign all 4 Launch Checklist gates in `/ops` → **Admin & Config**.
 
-## Seeded Sandbox Accounts
-- **Primary Demo Member (`/login`)**: `user@user.com` / `user@123` (`1,000.00 USDT`, KYC Approved)
-- **Seller 1 / Buyer 1 (`/login`)**: `+919876543210` & `+919876543211` / `DemoPass@2026`
-- **Pending KYC Member**: `+919876543212` / `DemoPass@2026`
-- **Main Admin (`/ops/login`)**: `admin@admin.com` / `admin@123`
-- **Other Staff (`/ops/login`)**: `support@veltro.exchange`, `compliance@veltro.exchange`, `treasury@veltro.exchange`, `admin@veltro.exchange` / `StaffPass@2026`
-- **Sandbox OTP / TOTP**: `123456`
+## Accounts & Authentication
+- Register member accounts via `/register` using email and password.
+- Provision staff/admin accounts directly in PostgreSQL with strong scrypt password hashes and rotate credentials regularly.
+- Configure all secrets strictly through root `.env` (never commit credentials or keys to source control).
 
 ## Local Unified Commands
 ```bash

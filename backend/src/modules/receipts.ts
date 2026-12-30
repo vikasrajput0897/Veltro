@@ -37,6 +37,9 @@ export function buildOrderReceipt(order: {
   const snapshot = (order.snapshotJson ?? {}) as Record<string, unknown>;
   const createdTimes = formatUtcAndIst(order.createdAt);
   const settledTimes = formatUtcAndIst(order.completedAt ?? order.createdAt);
+  const lockedByBid = Boolean(snapshot.lockedByBid);
+  const buyerFeeUnits = lockedByBid ? order.feeUnits : 0n;
+  const netReceivedUnits = lockedByBid ? order.quantityUnits - buyerFeeUnits : order.quantityUnits;
 
   return {
     receipt_number: `RCPT-${order.publicOrderId}`,
@@ -46,7 +49,9 @@ export function buildOrderReceipt(order: {
     fiat: 'INR',
     rate: order.rate.toString(),
     quantity: formatUsdt(order.quantityUnits, 2),
-    seller_fee: formatUsdt(order.feeUnits, 2),
+    seller_fee: formatUsdt(lockedByBid ? 0n : order.feeUnits, 2),
+    buyer_fee: formatUsdt(buyerFeeUnits, 2),
+    net_received_usdt: formatUsdt(netReceivedUnits, 2),
     total_reserved: formatUsdt(order.reservedUnits, 2),
     gross_inr: formatInrFromPaise(order.grossPaise),
     withholding_deductions_inr: formatInrFromPaise(order.withholdingPaise),

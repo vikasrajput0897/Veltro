@@ -7,7 +7,6 @@ import { assertProductionEnvSafe, env } from './config/env.js';
 import { logger } from './config/logger.js';
 import { createApp } from './app.js';
 import { prisma } from './db/prisma.js';
-import { seedDatabase } from './db/seed.js';
 import { recoverStaleOutboxLocks, runOutboxWorkerCycle } from './modules/outbox.js';
 
 assertProductionEnvSafe();
@@ -39,19 +38,6 @@ function loadNextFactory(frontendDir: string) {
     | ((opts: { dev: boolean; dir: string; hostname: string; port: number }) => NextAppInstance)
     | { default: (opts: { dev: boolean; dir: string; hostname: string; port: number }) => NextAppInstance };
   return typeof mod === 'function' ? mod : mod.default;
-}
-
-async function bootstrapSandboxIfEmpty() {
-  if (!env.SANDBOX_MODE || !env.AUTO_SEED_SANDBOX) return;
-  try {
-    const userCount = await prisma.user.count();
-    if (userCount === 0) {
-      await seedDatabase(prisma);
-      logger.info('Auto-seeded empty sandbox database on startup');
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Skipped startup sandbox auto-seed');
-  }
 }
 
 function startEmbeddedWorkerLoop() {
@@ -118,8 +104,6 @@ async function main() {
       });
     });
   }
-
-  void bootstrapSandboxIfEmpty();
 
   server.listen(env.PORT, '0.0.0.0', () => {
     logger.info(

@@ -24,7 +24,6 @@
     "lint:frontend": "npm --workspace=frontend run lint",
     "db:migrate": "npm --workspace=backend run db:migrate",
     "db:deploy": "node backend/scripts/with-root-env.mjs prisma migrate deploy --schema=backend/prisma/schema.prisma",
-    "db:seed": "npm --workspace=backend run db:seed",
     "gen:secrets": "npm --workspace=backend run gen:secrets",
     "test:backend": "npm --workspace=backend run test",
     "test:verification": "npm --workspace=backend run test:verification"

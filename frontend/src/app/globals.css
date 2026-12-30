@@ -10,8 +10,8 @@ html,
 body {
   font-size: 16px;
   line-height: 1.5;
-  background-color: #090b0e;
-  color: #f1f5f9;
+  background-color: #000000;
+  color: #eaecef;
 }
 
 .tabular-nums {
@@ -19,19 +19,18 @@ body {
 }
 
 .bg-hero-grid {
-  background-color: #090b0e;
+  background-color: #000000;
   background-image:
-    radial-gradient(circle at 80% 10%, rgba(16, 185, 129, 0.09) 0%, transparent 45%),
-    radial-gradient(circle at 15% 90%, rgba(16, 185, 129, 0.05) 0%, transparent 40%),
-    linear-gradient(180deg, #0b0e13 0%, #090b0e 100%);
+    radial-gradient(circle at 82% 8%, rgba(14, 203, 129, 0.12) 0%, transparent 40%),
+    radial-gradient(circle at 12% 88%, rgba(14, 203, 129, 0.06) 0%, transparent 38%),
+    linear-gradient(180deg, #050708 0%, #000000 100%);
 }
 
 .bg-ops-navy-hero {
-  background-color: #070a12;
+  background-color: #050708;
   background-image:
-    radial-gradient(circle at 82% 12%, rgba(99, 102, 241, 0.08) 0%, transparent 42%),
-    radial-gradient(circle at 15% 88%, rgba(16, 185, 129, 0.06) 0%, transparent 40%),
-    linear-gradient(180deg, #070a12 0%, #0a0f1c 100%);
+    radial-gradient(circle at 82% 12%, rgba(14, 203, 129, 0.08) 0%, transparent 42%),
+    linear-gradient(180deg, #050708 0%, #0b0e11 100%);
 }
 
 button:focus-visible,
@@ -39,7 +38,7 @@ a:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid #10b981;
+  outline: 2px solid #0ecb81;
   outline-offset: 2px;
 }
 

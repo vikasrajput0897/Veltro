@@ -4,16 +4,20 @@ import { z } from 'zod';
 import { OrderState, Prisma } from '@prisma/client';
 import { prisma } from '../db/prisma.js';
 import { ApiError, asyncHandler, reqId } from '../http/errors.js';
+import { buildPaginationMeta, parsePagination } from '../http/pagination.js';
 import { requireMember, resolveOptionalMember, resolveOptionalStaff, type AuthedRequest } from '../auth/session.js';
 import { executeIdempotent, sendIdempotentJson } from '../http/idempotency.js';
 import {
   cancelOrderService,
   createOrderFromQuoteService,
+  OPEN_ORDER_STATES,
   releaseOrderService,
   reportOrderPaidService,
   serializeOrderForParticipant,
 } from '../modules/orders.js';
 import { processOutboxBatch, processOutboxForPayloadRef } from '../modules/outbox.js';
+import { appendOrderEvent, detectExternalLinks } from '../modules/order-events.js';
+import { buildCsv } from '../modules/csv.js';
 import {
   openDisputeService,
   downloadEvidenceService,
@@ -40,6 +44,7 @@ ordersRouter.get(
     const orderIdQuery = (req.query.order_id as string | undefined)?.trim();
     const from = req.query.from as string | undefined;
     const to = req.query.to as string | undefined;
+    const { page, limit, skip } = parsePagination(req.query, { limit: 15, maxLimit: 50 });
 
     const roleFilter: Prisma.OrderWhereInput =
       roleParam === 'seller'
@@ -52,11 +57,11 @@ ordersRouter.get(
     if (statusParam && Object.values(OrderState).includes(statusParam)) {
       stateFilter = { state: statusParam };
     } else if (tab === 'active') {
-      stateFilter = { state: { in: ['RESERVING', 'AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING'] } };
+      stateFilter = { state: { in: OPEN_ORDER_STATES.filter((s) => s !== 'DISPUTED') } };
     } else if (tab === 'disputed') {
       stateFilter = { OR: [{ state: 'DISPUTED' }, { disputes: { some: {} } }] };
     } else if (tab === 'history') {
-      stateFilter = { state: { in: ['COMPLETED', 'CANCELLED', 'EXPIRED', 'FAILED'] } };
+      stateFilter = { state: { in: ['COMPLETED', 'CANCELLED', 'LOCK_FAILED'] } };
     }
 
     const createdAt: Prisma.DateTimeFilter = {};
@@ -67,32 +72,38 @@ ordersRouter.get(
       createdAt.lte = end;
     }
 
-    const orders = await prisma.order.findMany({
-      where: {
-        AND: [
-          roleFilter,
-          stateFilter,
-          ...(orderIdQuery
-            ? [
-                {
-                  OR: [
-                    { publicOrderId: { contains: orderIdQuery, mode: 'insensitive' as const } },
-                    { id: { contains: orderIdQuery, mode: 'insensitive' as const } },
-                  ],
-                },
-              ]
-            : []),
-          ...(from || to ? [{ createdAt }] : []),
-        ],
-      },
-      include: {
-        buyer: { select: { publicRef: true, displayName: true } },
-        seller: { select: { publicRef: true, displayName: true } },
-        disputes: { select: { id: true, caseRef: true, status: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 50,
-    });
+    const whereClause: Prisma.OrderWhereInput = {
+      AND: [
+        roleFilter,
+        stateFilter,
+        ...(orderIdQuery
+          ? [
+              {
+                OR: [
+                  { publicOrderId: { contains: orderIdQuery, mode: 'insensitive' as const } },
+                  { id: { contains: orderIdQuery, mode: 'insensitive' as const } },
+                ],
+              },
+            ]
+          : []),
+        ...(from || to ? [{ createdAt }] : []),
+      ],
+    };
+
+    const [orders, totalOrders] = await Promise.all([
+      prisma.order.findMany({
+        where: whereClause,
+        include: {
+          buyer: { select: { publicRef: true, displayName: true } },
+          seller: { select: { publicRef: true, displayName: true } },
+          disputes: { select: { id: true, caseRef: true, status: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.order.count({ where: whereClause }),
+    ]);
 
     res.json({
       orders: orders.map((o) => ({
@@ -111,7 +122,71 @@ ordersRouter.get(
         disputes: o.disputes,
         created_at: o.createdAt.toISOString(),
       })),
+      pagination: buildPaginationMeta(page, limit, totalOrders),
     });
+  })
+);
+
+ordersRouter.get(
+  '/orders/export',
+  requireMember,
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const tab = String(req.query.tab ?? 'all').toLowerCase();
+    const statusParam = (req.query.status as string | undefined)?.toUpperCase() as OrderState | undefined;
+    const roleParam = (req.query.role as string | undefined)?.toLowerCase();
+    const from = req.query.from as string | undefined;
+    const to = req.query.to as string | undefined;
+    const { page, limit, skip } = parsePagination(req.query, { limit: 15, maxLimit: 50 });
+
+    const roleFilter: Prisma.OrderWhereInput =
+      roleParam === 'seller'
+        ? { sellerId: actor.userId }
+        : roleParam === 'buyer'
+          ? { buyerId: actor.userId }
+          : { OR: [{ sellerId: actor.userId }, { buyerId: actor.userId }] };
+
+    let stateFilter: Prisma.OrderWhereInput = {};
+    if (statusParam && Object.values(OrderState).includes(statusParam)) {
+      stateFilter = { state: statusParam };
+    } else if (tab === 'active') {
+      stateFilter = { state: { in: OPEN_ORDER_STATES.filter((s) => s !== 'DISPUTED') } };
+    } else if (tab === 'disputed') {
+      stateFilter = { OR: [{ state: 'DISPUTED' }, { disputes: { some: {} } }] };
+    } else if (tab === 'history') {
+      stateFilter = { state: { in: ['COMPLETED', 'CANCELLED', 'LOCK_FAILED'] } };
+    }
+
+    const createdAt: Prisma.DateTimeFilter = {};
+    if (from) createdAt.gte = new Date(from);
+    if (to) {
+      const end = new Date(to);
+      end.setUTCHours(23, 59, 59, 999);
+      createdAt.lte = end;
+    }
+
+    const rows = await prisma.order.findMany({
+      where: { AND: [roleFilter, stateFilter, ...(from || to ? [{ createdAt }] : [])] },
+      orderBy: { createdAt: 'desc' },
+      take: 500,
+    });
+    const csv = buildCsv(
+      ['order_id', 'role', 'state', 'rate', 'quantity_usdt', 'fee_usdt', 'expected_inr', 'created_utc'],
+      rows.map((o) => [
+        o.publicOrderId,
+        o.sellerId === actor.userId ? 'SELLER' : 'BUYER',
+        o.state,
+        o.rate.toString(),
+        formatUsdt(o.quantityUnits, 2),
+        formatUsdt(o.feeUnits, 2),
+        formatInrFromPaise(o.expectedPaise),
+        o.createdAt.toISOString(),
+      ])
+    );
+    res.setHeader('content-type', 'text/csv; charset=utf-8');
+    res.setHeader('content-disposition', 'attachment; filename="veltro-orders.csv"');
+    res.setHeader('cache-control', 'no-store');
+    res.send(csv);
   })
 );
 
@@ -121,14 +196,20 @@ ordersRouter.post(
   asyncHandler(async (req, res) => {
     const actor = (req as AuthedRequest).actor!;
     const requestId = reqId(req);
+    const raw = (req.body ?? {}) as Record<string, unknown>;
     const parsed = z
       .object({
         quote_id: z.string().min(4),
+        consent_version: z.string().min(2).max(40).default('2026-12-v1'),
         simulate_behavior: z
           .enum(['NORMAL', 'TIMEOUT_ON_HOLD', 'TIMEOUT_ON_RELEASE', 'FAIL_DEFINITIVE'])
           .optional(),
       })
-      .parse(req.body);
+      .parse({
+        quote_id: raw.quote_id ?? raw.quoteId,
+        consent_version: raw.consent_version ?? raw.consentVersion ?? '2026-12-v1',
+        simulate_behavior: raw.simulate_behavior,
+      });
 
     const idem = await executeIdempotent({
       actorId: actor.userId,
@@ -139,6 +220,7 @@ ordersRouter.post(
         const order = await createOrderFromQuoteService({
           actorUserId: actor.userId,
           quoteId: parsed.quote_id,
+          consentVersion: parsed.consent_version,
           requestId,
           simulateBehavior: parsed.simulate_behavior,
           skipInlineDispatch: true,
@@ -154,8 +236,9 @@ ordersRouter.post(
           status: 202,
           body: {
             id: order.id,
+            orderId: order.publicOrderId,
             order_id: order.publicOrderId,
-            state: order.state, // RESERVING
+            state: order.state, // LOCK_PENDING
             version: order.version,
             quantity: formatUsdt(order.quantityUnits, 2),
             reserved_units: formatUsdt(order.reservedUnits, 2),
@@ -195,6 +278,7 @@ ordersRouter.get(
         buyer: { select: { publicRef: true, displayName: true } },
         seller: { select: { publicRef: true, displayName: true } },
         messages: { orderBy: { createdAt: 'asc' } },
+        events: { orderBy: { sequence: 'asc' } },
         disputes: {
           orderBy: { createdAt: 'desc' },
           include: {
@@ -234,10 +318,22 @@ ordersRouter.get(
         sender_role: m.senderRole,
         is_mine: m.senderId === actor.userId,
         body: m.body,
+        contains_external_link: detectExternalLinks(m.body),
         created_at: m.createdAt.toISOString(),
+      })),
+      events: order.events.map((ev) => ({
+        id: ev.id,
+        sequence: ev.sequence,
+        actor_role: ev.actorRole,
+        event_type: ev.eventType,
+        body: ev.body,
+        is_mine: ev.actorId === actor.userId,
+        contains_external_link: ev.body ? detectExternalLinks(ev.body) : false,
+        created_at: ev.createdAt.toISOString(),
       })),
       disputes: order.disputes.map((d) => {
         const times = formatUtcAndIst(d.createdAt);
+        const nextUpdateTimes = formatUtcAndIst(d.nextUpdateAt);
         return {
           id: d.id,
           case_ref: d.caseRef,
@@ -248,6 +344,8 @@ ordersRouter.get(
           reference: d.reference,
           resolution_summary: d.resolutionSummary,
           appeal_instructions: d.appealInstructions,
+          next_update_at: d.nextUpdateAt?.toISOString() ?? null,
+          next_update_ist: nextUpdateTimes.ist,
           created_at: d.createdAt.toISOString(),
           created_utc: times.utc,
           created_ist: times.ist,
@@ -264,15 +362,63 @@ ordersRouter.get(
   })
 );
 
+ordersRouter.get(
+  '/orders/:id/events',
+  requireMember,
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const afterSeq = Math.max(0, Number(req.query.after_seq ?? 0) || 0);
+    const order = await prisma.order.findFirst({
+      where: { OR: [{ id: String(req.params.id) }, { publicOrderId: String(req.params.id) }] },
+      select: { id: true, buyerId: true, sellerId: true, nextSequence: true, state: true, version: true },
+    });
+    if (!order) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Order not found');
+    if (order.buyerId !== actor.userId && order.sellerId !== actor.userId) {
+      throw new ApiError(403, 'FORBIDDEN', 'Only order participants can read order events');
+    }
+    const events = await prisma.orderEvent.findMany({
+      where: { orderId: order.id, sequence: { gt: afterSeq } },
+      orderBy: { sequence: 'asc' },
+    });
+    res.json({
+      order_id: order.id,
+      state: order.state,
+      version: order.version,
+      last_sequence: order.nextSequence,
+      events: events.map((ev) => ({
+        id: ev.id,
+        sequence: ev.sequence,
+        actor_role: ev.actorRole,
+        event_type: ev.eventType,
+        body: ev.body,
+        is_mine: ev.actorId === actor.userId,
+        contains_external_link: ev.body ? detectExternalLinks(ev.body) : false,
+        created_at: ev.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
 ordersRouter.post(
   '/orders/:id/paid',
   requireMember,
   asyncHandler(async (req, res) => {
     const actor = (req as AuthedRequest).actor!;
     const requestId = reqId(req);
+    const raw = (req.body ?? {}) as Record<string, unknown>;
     const parsed = z
-      .object({ bank_ref: z.string().min(4).max(64), expected_version: z.number().int().positive() })
-      .parse(req.body);
+      .object({
+        bank_ref: z.string().min(4).max(64),
+        payer_method_id: z.string().min(4).optional(),
+        sent_declaration: z.boolean().optional(),
+        expected_version: z.number().int().positive(),
+      })
+      .parse({
+        bank_ref: raw.bank_ref ?? raw.reference,
+        payer_method_id: raw.payer_method_id ?? raw.payerMethodId,
+        sent_declaration: raw.sent_declaration ?? raw.sentDeclaration,
+        expected_version: raw.expected_version ?? raw.expectedVersion,
+      });
 
     const target = await prisma.order.findFirst({
       where: { OR: [{ id: String(req.params.id) }, { publicOrderId: String(req.params.id) }] },
@@ -290,6 +436,8 @@ ordersRouter.post(
           buyerId: actor.userId,
           orderId: target.id,
           bankRef: parsed.bank_ref,
+          payerMethodId: parsed.payer_method_id,
+          sentDeclaration: parsed.sent_declaration,
           expectedVersion: parsed.expected_version,
           requestId,
         });
@@ -410,7 +558,15 @@ ordersRouter.post(
     const requestId = reqId(req);
     const parsed = z
       .object({
-        category: z.enum(['MISSING_CREDIT', 'WRONG_AMOUNT', 'NAME_MISMATCH', 'LATE_TRANSFER', 'SUSPECTED_FRAUD', 'OTHER']),
+        category: z.enum([
+          'MISSING_CREDIT',
+          'WRONG_AMOUNT',
+          'NAME_MISMATCH',
+          'PAID_UNRELEASED',
+          'LATE_TRANSFER',
+          'SUSPECTED_FRAUD',
+          'OTHER',
+        ]),
         narrative: z.string().min(10).max(2000),
         reference: z.string().max(120).optional(),
         evidence_ids: z.array(z.string()).optional(),
@@ -498,19 +654,33 @@ ordersRouter.post(
     if (/\b(atm\s*pin|cvv|netbanking\s*password|mpin|upi\s*pin)\b/i.test(body)) {
       throw new ApiError(422, 'SENSITIVE_CREDENTIAL_BLOCKED', 'Never ask for or share bank passwords or PINs');
     }
-    const msg = await prisma.orderMessage.create({
-      data: {
+    const role = order.sellerId === actor.userId ? 'SELLER' : 'BUYER';
+    const trimmed = body.trim();
+    const { msg, event } = await prisma.$transaction(async (tx) => {
+      const createdMsg = await tx.orderMessage.create({
+        data: {
+          orderId: order.id,
+          senderId: actor.userId,
+          senderRole: role,
+          body: trimmed,
+        },
+      });
+      const createdEvent = await appendOrderEvent(tx, {
         orderId: order.id,
-        senderId: actor.userId,
-        senderRole: order.sellerId === actor.userId ? 'SELLER' : 'BUYER',
-        body: body.trim(),
-      },
+        actorId: actor.userId,
+        actorRole: role,
+        eventType: 'CHAT_MESSAGE',
+        body: trimmed,
+      });
+      return { msg: createdMsg, event: createdEvent };
     });
     res.status(201).json({
       id: msg.id,
+      sequence: event.sequence,
       sender_role: msg.senderRole,
       is_mine: true,
       body: msg.body,
+      contains_external_link: detectExternalLinks(msg.body),
       created_at: msg.createdAt.toISOString(),
     });
   })
@@ -657,6 +827,14 @@ ordersRouter.get(
     }
 
     const url = await createEvidencePresignedUrl(ev.objectKey, 120);
+    await prisma.evidenceAccessLog.create({
+      data: {
+        evidenceId: ev.id,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        action: 'PRESIGNED',
+      },
+    });
     res.json({
       evidence_id: ev.id,
       storage_provider: env.EVIDENCE_STORAGE_PROVIDER,

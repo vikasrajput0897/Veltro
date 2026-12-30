@@ -39,17 +39,19 @@ import {
 } from '../auth/session.js';
 import { MEMBER_REFRESH_COOKIE } from '../security/jwt.js';
 import { createNotification, recordAuditLog } from '../modules/audit.js';
+import { assertOnboardingAllowed } from '../modules/config.js';
+import { sendOtpEmail } from '../modules/email.js';
+import { OPEN_ORDER_STATES } from '../modules/orders.js';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
 
 export const authRouter = Router();
 
 const registerSchema = z.object({
-  phone: z.string().regex(/^\+?[1-9]\d{7,14}$/, 'Enter valid E.164 phone number'),
-  password: z.string().min(8).max(128),
-  display_name: z.string().min(2).max(80),
+  email: z.string().trim().email('Enter a valid email address'),
+  password: z.string().min(8, 'Password must be at least 8 characters').max(128),
+  display_name: z.string().min(2, 'Enter your name').max(80),
   consent_version: z.string().min(3).max(40).default('2026-12-v1'),
-  phone_otp: z.string().regex(/^\d{6}$/),
 });
 
 const loginSchema = z
@@ -66,26 +68,33 @@ const loginSchema = z
 authRouter.post(
   '/otp/send',
   asyncHandler(async (req, res) => {
+    await assertOnboardingAllowed();
     const ip = extractClientIp(req);
     const deviceId = extractDeviceId(req);
     const parsed = z
       .object({
-        phone: z.string().regex(/^\+?[1-9]\d{7,14}$/, 'Enter valid E.164 phone number'),
+        email: z.string().trim().email('Enter a valid email address'),
       })
       .parse(req.body);
+    const normEmail = parsed.email.toLowerCase();
 
     await enforceRateLimit([
-      { key: `otp-send:ip:${ip}`, limit: 10, windowSeconds: 300 },
-      { key: `otp-send:dev:${deviceId}`, limit: 5, windowSeconds: 300 },
-      { key: `otp-send:acct:${parsed.phone}`, limit: 3, windowSeconds: 300 },
+      { key: `otp-send:ip:${ip}`, limit: 15, windowSeconds: 300 },
+      { key: `otp-send:dev:${deviceId}`, limit: 6, windowSeconds: 300 },
+      { key: `otp-send:acct:${normEmail}`, limit: 3, windowSeconds: 300 },
     ]);
+
+    const existing = await prisma.user.findFirst({ where: { email: normEmail }, select: { id: true } });
+    if (existing) {
+      throw new ApiError(409, 'EMAIL_EXISTS', 'An account with this email already exists. Please sign in.');
+    }
 
     const code = env.SANDBOX_MODE ? '123456' : String(crypto.randomInt(100000, 1000000));
     await prisma.idempotencyRecord.upsert({
       where: {
         actorId_operation_idempotencyKey: {
-          actorId: parsed.phone,
-          operation: 'PHONE_OTP',
+          actorId: normEmail,
+          operation: 'EMAIL_OTP',
           idempotencyKey: 'latest',
         },
       },
@@ -96,8 +105,8 @@ authRouter.post(
         expiresAt: new Date(Date.now() + 10 * 60_000),
       },
       create: {
-        actorId: parsed.phone,
-        operation: 'PHONE_OTP',
+        actorId: normEmail,
+        operation: 'EMAIL_OTP',
         idempotencyKey: 'latest',
         requestHash: sha256Hex(code),
         statusCode: 0,
@@ -106,9 +115,7 @@ authRouter.post(
       },
     });
 
-    if (!env.SANDBOX_MODE) {
-      logger.info({ phoneMask: maskPhone(parsed.phone) }, 'Phone OTP issued via SMS gateway hook');
-    }
+    await sendOtpEmail({ to: normEmail, code, purpose: 'SIGNUP' });
 
     res.json({
       sent: true,
@@ -121,63 +128,36 @@ authRouter.post(
 authRouter.post(
   '/register',
   asyncHandler(async (req, res) => {
+    await assertOnboardingAllowed();
     const requestId = reqId(req);
     const ip = extractClientIp(req);
     const deviceId = extractDeviceId(req);
     const parsed = registerSchema.parse(req.body);
+    const normEmail = parsed.email.toLowerCase();
 
     await enforceRateLimit([
       { key: `reg:ip:${ip}`, limit: 15, windowSeconds: 300 },
       { key: `reg:dev:${deviceId}`, limit: 10, windowSeconds: 300 },
-      { key: `reg:acct:${parsed.phone}`, limit: 5, windowSeconds: 300 },
+      { key: `reg:acct:${normEmail}`, limit: 5, windowSeconds: 300 },
     ]);
 
-    if (env.SANDBOX_MODE) {
-      if (parsed.phone_otp !== '123456') {
-        throw new ApiError(422, 'INVALID_OTP', 'Invalid phone OTP (use 123456 in sandbox)');
-      }
-    } else {
-      const otpRec = await prisma.idempotencyRecord.findUnique({
-        where: {
-          actorId_operation_idempotencyKey: {
-            actorId: parsed.phone,
-            operation: 'PHONE_OTP',
-            idempotencyKey: 'latest',
-          },
-        },
-      });
-      if (!otpRec || otpRec.expiresAt <= new Date()) {
-        throw new ApiError(422, 'OTP_EXPIRED', 'Request a fresh phone verification code first');
-      }
-      const meta = (otpRec.responseBody ?? {}) as { attempts?: number };
-      const attempts = Number(meta.attempts ?? 0);
-      if (attempts >= 5) {
-        throw new ApiError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many wrong OTP guesses; request a new code');
-      }
-      if (otpRec.requestHash !== sha256Hex(parsed.phone_otp)) {
-        await prisma.idempotencyRecord.update({
-          where: { id: otpRec.id },
-          data: { responseBody: { attempts: attempts + 1 } },
-        });
-        throw new ApiError(422, 'INVALID_OTP', 'Invalid phone verification code');
-      }
-      await prisma.idempotencyRecord.delete({ where: { id: otpRec.id } }).catch(() => {});
-    }
-
-    const existing = await prisma.user.findUnique({ where: { phone: parsed.phone } });
-    if (existing) throw new ApiError(409, 'PHONE_EXISTS', 'Phone number already registered');
+    const existing = await prisma.user.findFirst({ where: { email: normEmail } });
+    if (existing) throw new ApiError(409, 'EMAIL_EXISTS', 'Email address is already registered');
 
     const user = await prisma.$transaction(async (tx) => {
+      // No phone required: generate unique placeholder stored in non-nullable User.phone column
+      const syntheticPhone = `em_${crypto.randomBytes(8).toString('hex')}`;
       const created = await tx.user.create({
         data: {
           publicRef: generateOpaqueRef('USR', 5),
-          phone: parsed.phone,
-          phoneVerified: true,
+          email: normEmail,
+          phone: syntheticPhone,
+          phoneVerified: false,
           passwordHash: hashPassword(parsed.password),
           displayName: parsed.display_name.trim(),
           role: 'MEMBER',
           consentVersion: parsed.consent_version,
-          kycStatus: 'NOT_STARTED',
+          kycStatus: env.REQUIRE_KYC ? 'NOT_STARTED' : 'APPROVED',
           totpSecretEnc: encryptString(generateTotpSecret()),
         },
       });
@@ -212,6 +192,7 @@ authRouter.post(
       user: {
         id: user.id,
         public_ref: user.publicRef,
+        email: user.email,
         display_name: user.displayName,
         role: user.role,
         kyc_status: user.kycStatus,
@@ -428,6 +409,11 @@ authRouter.post(
           expiresAt: new Date(Date.now() + 10 * 60_000),
         },
       });
+      if (user.email) {
+        await sendOtpEmail({ to: user.email, code, purpose: 'RECOVERY' }).catch((err) =>
+          logger.error({ err, userId: user.id }, 'Recovery email OTP send failed')
+        );
+      }
     }
     return res.json({
       message: 'If an account matches those details, recovery instructions were sent.',
@@ -440,13 +426,13 @@ authRouter.get(
   requireMember,
   asyncHandler(async (req, res) => {
     const actor = (req as AuthedRequest).actor!;
-    const [user, balances, activeOrders, notifications, paymentMethods, sessions] = await Promise.all([
+    const [user, balances, activeOrders, notifications, paymentMethods, sessions, latestPendingKyc, latestPendingBank] = await Promise.all([
       prisma.user.findUnique({ where: { id: actor.userId } }),
       getUserUsdtBalances(prisma, actor.userId),
       prisma.order.findMany({
         where: {
           OR: [{ sellerId: actor.userId }, { buyerId: actor.userId }],
-          state: { in: ['RESERVING', 'AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING', 'DISPUTED'] },
+          state: { in: OPEN_ORDER_STATES },
         },
         orderBy: { createdAt: 'desc' },
         take: 10,
@@ -460,21 +446,37 @@ authRouter.get(
         where: { userId: actor.userId, revokedAt: null, expiresAt: { gt: new Date() } },
         orderBy: { lastSeenAt: 'desc' },
       }),
+      prisma.kycCheck.findFirst({
+        where: { userId: actor.userId, decision: 'PENDING' },
+        orderBy: { createdAt: 'desc' },
+        select: { providerRef: true },
+      }),
+      prisma.bankVerificationSession.findFirst({
+        where: { userId: actor.userId, status: { in: ['PENDING', 'REVIEW_REQUIRED'] } },
+        orderBy: { createdAt: 'desc' },
+        select: { verificationId: true, status: true },
+      }),
     ]);
 
     const requiredActions: string[] = [];
-    if (user?.kycStatus !== 'APPROVED') requiredActions.push('COMPLETE_KYC');
+    if (env.REQUIRE_KYC && user?.kycStatus !== 'APPROVED') requiredActions.push('COMPLETE_KYC');
     if (paymentMethods.filter((m) => m.status === 'ACTIVE').length === 0) requiredActions.push('ADD_BANK_METHOD');
     if (!user?.totpEnabled && !user?.passkeyRegistered) requiredActions.push('ENABLE_AUTHENTICATOR');
 
     res.json({
+      require_kyc: env.REQUIRE_KYC,
       user: {
         id: actor.userId,
         public_ref: actor.publicRef,
         display_name: actor.displayName,
-        phone_mask: maskPhone(actor.phone),
+        public_alias: user?.publicAlias ?? actor.publicRef,
+        phone_mask: actor.phone.startsWith('em_')
+          ? (actor.email ? actor.email.replace(/(.).+(@.+)/, '$1***$2') : 'Email account')
+          : maskPhone(actor.phone),
         role: actor.role,
         kyc_status: actor.kycStatus,
+        pending_kyc_ref: latestPendingKyc?.providerRef ?? null,
+        pending_bank_ref: latestPendingBank?.verificationId ?? null,
         status: actor.status,
         risk_tier: actor.riskTier,
         totp_enabled: user?.totpEnabled ?? false,

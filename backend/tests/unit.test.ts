@@ -3,17 +3,22 @@ import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 import { createExpressRateLimiter } from '../src/http/rate-limit.js';
 import { attachRequestId } from '../src/http/errors.js';
+import { buildPaginationMeta, parsePagination } from '../src/http/pagination.js';
 import {
+  calculateBuyFeeUnits,
   calculateQuoteAmounts,
+  ceilUsdtFromPaise,
   computeGrossPaise,
   divRoundHalfUp,
   floorUsdtFromPaise,
   formatInrFromPaise,
   formatUsdt,
+  MIN_TRADE_USDT_UNITS,
   MoneyError,
   parseInrToPaise,
   parseUsdtToUnits,
 } from '../src/domain/money.js';
+import { detectExternalLinks } from '../src/modules/order-events.js';
 import {
   decryptBuffer,
   decryptString,
@@ -49,8 +54,8 @@ import { assertProductionEnvSafe, env, getProviderReadinessSummary } from '../sr
 import { prisma } from '../src/db/prisma.js';
 import { getEncryptedEvidenceObject, putEncryptedEvidenceObject } from '../src/modules/storage.js';
 
-describe('PRD Page 4: Deterministic Integer Arithmetic', () => {
-  it('computes exact worked example: 100 USDT @ INR 90 with 0.50 USDT seller fee', () => {
+describe('PRD V3 Page 12: Deterministic Integer Arithmetic', () => {
+  it('computes exact 0.50% sell-bid lock and creation fee math (100 USDT -> 0.50 fee, 100.50 debited)', () => {
     const quote = calculateQuoteAmounts({
       quantityUnits: parseUsdtToUnits('100'),
       rateStr: '90.00',
@@ -64,6 +69,31 @@ describe('PRD Page 4: Deterministic Integer Arithmetic', () => {
     expect(quote.expectedPaise).toBe(900_000n);
     expect(formatUsdt(quote.requiredUnits, 2)).toBe('100.50');
     expect(formatInrFromPaise(quote.expectedPaise)).toBe('9000.00');
+  });
+
+  it('computes exact 0.50% buyer fee and min 1 USDT rule with zero-sum net credit', () => {
+    expect(MIN_TRADE_USDT_UNITS).toBe(1_000_000n);
+    const large = calculateBuyFeeUnits(parseUsdtToUnits('100'), 50);
+    expect(large.buyerFeeUnits).toBe(500_000n);
+    expect(large.netReceiveUnits).toBe(99_500_000n);
+    expect(large.buyerFeeUnits + large.netReceiveUnits).toBe(100_000_000n);
+
+    const minOrder = calculateBuyFeeUnits(MIN_TRADE_USDT_UNITS, 50);
+    expect(minOrder.buyerFeeUnits).toBe(5_000n);
+    expect(minOrder.netReceiveUnits).toBe(995_000n);
+    expect(formatUsdt(minOrder.buyerFeeUnits, 2)).toBe('0.005');
+    expect(formatUsdt(minOrder.netReceiveUnits, 2)).toBe('0.995');
+  });
+
+  it('rounds required USDT UP to 0.01 USDT for INR targets and recomputes actual INR (PRD Page 12)', () => {
+    const res = ceilUsdtFromPaise(parseInrToPaise('1000'), '90.00');
+    expect(formatUsdt(res.quantityUnits, 2)).toBe('11.12');
+    expect(formatInrFromPaise(res.recalculatedGrossPaise)).toBe('1000.80');
+  });
+
+  it('detects external links in order chat messages', () => {
+    expect(detectExternalLinks('Ping me at https://evil.example or t.me/foo')).toBe(true);
+    expect(detectExternalLinks('Transfer sent via IMPS, ref 7842')).toBe(false);
   });
 
   it('rounds gross INR once half-up to nearest paise', () => {
@@ -83,6 +113,35 @@ describe('PRD Page 4: Deterministic Integer Arithmetic', () => {
     expect(() => parseUsdtToUnits('-5')).toThrow(MoneyError);
     expect(() => parseUsdtToUnits('1.1234567')).toThrow(MoneyError);
   });
+
+  it('clamps pagination inputs and builds accurate pagination metadata', () => {
+    expect(parsePagination({ page: '0', limit: '999' }, { limit: 15, maxLimit: 50 })).toEqual({
+      page: 1,
+      limit: 50,
+      skip: 0,
+    });
+    expect(parsePagination({ page: '3', limit: '10' })).toEqual({
+      page: 3,
+      limit: 10,
+      skip: 20,
+    });
+    expect(buildPaginationMeta(2, 10, 25)).toEqual({
+      page: 2,
+      limit: 10,
+      total: 25,
+      total_pages: 3,
+      has_next: true,
+      has_prev: true,
+    });
+    expect(buildPaginationMeta(1, 10, 0)).toEqual({
+      page: 1,
+      limit: 10,
+      total: 0,
+      total_pages: 1,
+      has_next: false,
+      has_prev: false,
+    });
+  });
 });
 
 describe('Security, Encryption, TOTP, Webhooks, and Member/Staff JWT Separation', () => {
@@ -98,8 +157,9 @@ describe('Security, Encryption, TOTP, Webhooks, and Member/Staff JWT Separation'
   });
 
   it('verifies scrypt passwords and RFC 6238 TOTP', () => {
-    const h = hashPassword('DemoPass@2026');
-    expect(verifyPassword('DemoPass@2026', h)).toBe(true);
+    const sample = 'Sample-Unit-Test-Pw#1';
+    const h = hashPassword(sample);
+    expect(verifyPassword(sample, h)).toBe(true);
     expect(verifyPassword('wrong', h)).toBe(false);
 
     const sec = generateTotpSecret();
@@ -169,12 +229,14 @@ describe('CSV Neutralization, Receipts & Launch Gates', () => {
     expect(areAllLaunchGatesSigned(signed)).toBe(true);
   });
 
-  it('rejects default dev secrets when NODE_ENV is production', () => {
+  it('rejects missing, short, or dev-prefixed secrets when NODE_ENV is production', () => {
     const prevNodeEnv = env.NODE_ENV;
     const prevJwtSecret = env.JWT_SECRET;
     try {
       env.NODE_ENV = 'production';
-      env.JWT_SECRET = 'dev-member-access-secret-change-in-production-32bytes';
+      env.JWT_SECRET = '';
+      expect(() => assertProductionEnvSafe()).toThrow(/Refusing to start/);
+      env.JWT_SECRET = 'dev-placeholder-secret';
       expect(() => assertProductionEnvSafe()).toThrow(/Refusing to start/);
     } finally {
       env.NODE_ENV = prevNodeEnv;

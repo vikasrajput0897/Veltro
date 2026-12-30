@@ -122,6 +122,14 @@ export function createApp() {
   app.use('/v1', ordersRouter);
   app.use('/v1', walletRouter);
   app.use('/v1/ops', opsRouter);
+  // PRD Page 18 contract aliases for staff dispute proposals & approvals only
+  app.use('/v1/cases', (req, res, next) => {
+    if (!/^\/[^/]+\/(proposals|approvals)\/?$/.test(req.path)) {
+      return next();
+    }
+    req.url = `/cases${req.url}`;
+    opsRouter(req, res, next);
+  });
 
   app.use((req, res) => {
     res.status(404).json({

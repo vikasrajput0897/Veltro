@@ -3,6 +3,7 @@ import { OrderState, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../db/prisma.js';
 import { ApiError, asyncHandler, reqId } from '../http/errors.js';
+import { buildPaginationMeta, parsePagination } from '../http/pagination.js';
 import {
   clearStaffCookies,
   createSessionTokens,
@@ -29,6 +30,9 @@ import { getProviderReadinessSummary, env } from '../config/env.js';
 import { formatInrFromPaise, formatUsdt, parseUsdtToUnits } from '../domain/money.js';
 import { postBalancedJournal, systemAccountKey, userAccountKey } from '../domain/ledger.js';
 import { approveCaseOutcomeService, proposeCaseOutcomeService } from '../modules/disputes.js';
+import { approveNoPaymentUnlockService, OPEN_ORDER_STATES } from '../modules/orders.js';
+import { computeReconciliationSnapshot } from '../modules/outbox.js';
+import { getTronWalletBalances } from '../modules/tron.js';
 import { buildCsv } from '../modules/csv.js';
 import { formatUtcAndIst } from '../modules/receipts.js';
 
@@ -168,11 +172,15 @@ opsRouter.get(
       releasedOrders,
       agedHolds,
       outboxBacklog,
+      quotesTotal,
+      confirmedHoldsTotal,
+      oldestOpenCase,
+      latestRecon,
     ] = await Promise.all([
       prisma.order.count({
-        where: { state: { in: ['RESERVING', 'AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING', 'DISPUTED'] } },
+        where: { state: { in: OPEN_ORDER_STATES } },
       }),
-      prisma.order.count({ where: { state: 'AWAITING_PAYMENT', deadline: { lt: now } } }),
+      prisma.order.count({ where: { state: { in: ['AWAITING_PAYMENT', 'PAYMENT_REVIEW'] }, deadline: { lt: now } } }),
       prisma.order.findMany({ where: { state: 'DISPUTED' }, select: { expectedPaise: true, reservedUnits: true } }),
       prisma.withdrawalRequest.count({ where: { status: { in: ['RESERVED', 'DISPATCHING', 'BROADCAST'] } } }),
       prisma.treasuryException.count({ where: { status: { in: ['OPEN', 'INVESTIGATING'] } } }),
@@ -186,11 +194,19 @@ opsRouter.get(
       }),
       prisma.order.count({
         where: {
-          state: { in: ['RESERVING', 'AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING', 'DISPUTED'] },
+          state: { in: OPEN_ORDER_STATES },
           createdAt: { lt: new Date(now.getTime() - 60 * 60_000) },
         },
       }),
       prisma.outboxEvent.count({ where: { status: { in: ['PENDING', 'FAILED'] } } }),
+      prisma.quote.count(),
+      prisma.order.count({ where: { holdConfirmedAt: { not: null } } }),
+      prisma.disputeCase.findFirst({
+        where: { status: { in: ['OPEN', 'UNDER_REVIEW', 'PENDING_APPROVAL', 'ESCALATED'] } },
+        orderBy: { createdAt: 'asc' },
+        select: { createdAt: true },
+      }),
+      prisma.reconciliationSnapshot.findFirst({ orderBy: { createdAt: 'desc' } }),
     ]);
 
     const disputedPaise = disputedOrders.reduce((a, o) => a + o.expectedPaise, 0n);
@@ -211,15 +227,26 @@ opsRouter.get(
       pilot_metrics: {
         completion_ratio_pct: allOrders > 0 ? Math.round((completedOrders / allOrders) * 1000) / 10 : 0,
         disputes_per_100_orders: allOrders > 0 ? Math.round((disputesTotal / allOrders) * 1000) / 10 : 0,
+        disputes_per_100_holds: confirmedHoldsTotal > 0 ? Math.round((disputesTotal / confirmedHoldsTotal) * 1000) / 10 : 0,
         median_reported_to_release_sec: durations.length > 0 ? durations[Math.floor(durations.length / 2)] : 0,
         aged_holds_gt_1h: agedHolds,
+        quotes_created: quotesTotal,
+        confirmed_holds: confirmedHoldsTotal,
+        completed_trades: completedOrders,
+        oldest_open_case_minutes: oldestOpenCase
+          ? Math.max(0, Math.round((now.getTime() - oldestOpenCase.createdAt.getTime()) / 60_000))
+          : 0,
+        ledger_diff_usdt: latestRecon ? formatUsdt(latestRecon.differenceUnits, 6) : '0.000000',
       },
       system_health: {
         data_freshness: now.toISOString(),
         postgres: 'HEALTHY',
         custody_partner: cfg.sandboxMode ? 'SANDBOX_HEALTHY' : 'LIVE_HEALTHY',
         outbox_backlog: outboxBacklog,
+        onboarding_paused: cfg.onboardingPaused,
         trading_paused: cfg.tradingPaused,
+        deposits_paused: cfg.depositsPaused,
+        releases_paused: cfg.releasesPaused,
         withdrawals_paused: cfg.withdrawalsPaused,
         sandbox_mode: cfg.sandboxMode,
         live_trading_enabled: cfg.liveTradingEnabled,
@@ -236,36 +263,45 @@ opsRouter.get(
   asyncHandler(async (req, res) => {
     const q = String(req.query.q ?? '').trim();
     const filter = String(req.query.filter ?? '');
+    const { page, limit, skip } = parsePagination(req.query, { limit: 20, maxLimit: 50 });
     const now = new Date();
 
-    const orders = await prisma.order.findMany({
-      where: {
-        ...(filter === 'overdue'
-          ? { state: 'AWAITING_PAYMENT', deadline: { lt: now } }
+    const whereClause: Prisma.OrderWhereInput = {
+      ...(filter === 'overdue'
+        ? { state: { in: ['AWAITING_PAYMENT', 'PAYMENT_REVIEW'] }, deadline: { lt: now } }
+        : filter === 'review'
+          ? { state: 'PAYMENT_REVIEW' }
           : filter === 'active'
-            ? { state: { in: ['RESERVING', 'AWAITING_PAYMENT', 'PAYMENT_REPORTED', 'RELEASING', 'DISPUTED'] } }
+            ? { state: { in: OPEN_ORDER_STATES } }
             : {}),
-        ...(q
-          ? {
-              OR: [
-                { publicOrderId: { contains: q, mode: 'insensitive' } },
-                { id: { contains: q, mode: 'insensitive' } },
-                { buyer: { publicRef: { contains: q, mode: 'insensitive' } } },
-                { seller: { publicRef: { contains: q, mode: 'insensitive' } } },
-              ],
-            }
-          : {}),
-      },
-      include: {
-        buyer: { select: { publicRef: true, kycStatus: true } },
-        seller: { select: { publicRef: true, kycStatus: true } },
-        paymentClaim: { select: { bankRefMask: true, reportedAt: true } },
-        messages: { orderBy: { createdAt: 'asc' }, take: 30 },
-        disputes: { select: { id: true, caseRef: true, status: true, reason: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 40,
-    });
+      ...(q
+        ? {
+            OR: [
+              { publicOrderId: { contains: q, mode: 'insensitive' } },
+              { id: { contains: q, mode: 'insensitive' } },
+              { buyer: { publicRef: { contains: q, mode: 'insensitive' } } },
+              { seller: { publicRef: { contains: q, mode: 'insensitive' } } },
+            ],
+          }
+        : {}),
+    };
+
+    const [orders, totalOrders] = await Promise.all([
+      prisma.order.findMany({
+        where: whereClause,
+        include: {
+          buyer: { select: { publicRef: true, kycStatus: true } },
+          seller: { select: { publicRef: true, kycStatus: true } },
+          paymentClaim: { select: { bankRefMask: true, reportedAt: true } },
+          messages: { orderBy: { createdAt: 'asc' }, take: 30 },
+          disputes: { select: { id: true, caseRef: true, status: true, reason: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.order.count({ where: whereClause }),
+    ]);
 
     res.json({
       orders: orders.map((o) => {
@@ -297,6 +333,7 @@ opsRouter.get(
           created_at: o.createdAt.toISOString(),
         };
       }),
+      pagination: buildPaginationMeta(page, limit, totalOrders),
     });
   })
 );
@@ -313,7 +350,7 @@ opsRouter.post(
         order_id: z.string().min(4),
         reason: z.string().min(4).max(400),
         category: z
-          .enum(['MISSING_CREDIT', 'WRONG_AMOUNT', 'NAME_MISMATCH', 'LATE_TRANSFER', 'SUSPECTED_FRAUD', 'OTHER'])
+          .enum(['MISSING_CREDIT', 'WRONG_AMOUNT', 'NAME_MISMATCH', 'PAID_UNRELEASED', 'LATE_TRANSFER', 'SUSPECTED_FRAUD', 'OTHER'])
           .default('OTHER'),
       })
       .parse(req.body);
@@ -350,9 +387,10 @@ opsRouter.post(
         openedById: actor.userId,
         reason: parsed.category,
         narrative: parsed.reason,
-        isLinkedIncident: order.state === 'COMPLETED',
+        isLinkedIncident: ['COMPLETED', 'CANCELLED', 'RELEASE_PENDING', 'UNLOCK_PENDING'].includes(order.state),
         amountPaise: order.expectedPaise,
-        responseDeadline: new Date(Date.now() + 30 * 60_000),
+        responseDeadline: new Date(Date.now() + 15 * 60_000),
+        nextUpdateAt: new Date(Date.now() + 4 * 60 * 60_000),
       },
     });
     await recordAuditLog(prisma, {
@@ -368,6 +406,38 @@ opsRouter.post(
   })
 );
 
+// Documented no-payment check unlock (PAYMENT_REVIEW -> UNLOCK_PENDING -> CANCELLED; Support gets 403)
+opsRouter.post(
+  '/orders/:id/no-payment-unlock',
+  requireStaff(['COMPLIANCE', 'TREASURY', 'ADMIN']),
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const requestId = reqId(req);
+    const parsed = z
+      .object({
+        check_notes: z.string().min(10).max(1000),
+        expected_version: z.number().int().positive(),
+      })
+      .parse(req.body);
+
+    const target = await prisma.order.findFirst({
+      where: { OR: [{ id: String(req.params.id) }, { publicOrderId: String(req.params.id) }] },
+      select: { id: true },
+    });
+    if (!target) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Order not found');
+
+    const updated = await approveNoPaymentUnlockService({
+      orderId: target.id,
+      staffId: actor.userId,
+      staffRole: actor.role,
+      checkNotes: parsed.check_notes,
+      expectedVersion: parsed.expected_version,
+      requestId,
+    });
+    res.json({ id: updated.id, order_id: updated.publicOrderId, state: updated.state, version: updated.version });
+  })
+);
+
 // Disputes Queue & Dual-Control
 opsRouter.get(
   '/cases',
@@ -375,6 +445,7 @@ opsRouter.get(
   asyncHandler(async (req, res) => {
     const actor = (req as AuthedRequest).actor!;
     const sort = String(req.query.sort ?? 'age');
+    const { page, limit, skip } = parsePagination(req.query, { limit: 20, maxLimit: 50 });
     const now = new Date();
 
     await prisma.disputeCase.updateMany({
@@ -389,54 +460,58 @@ opsRouter.get(
           ? [{ riskScore: 'desc' as const }, { priority: 'asc' as const }]
           : [{ priority: 'asc' as const }, { createdAt: 'asc' as const }];
 
-    const cases = await prisma.disputeCase.findMany({
-      orderBy,
-      include: {
-        order: {
-          select: {
-            id: true,
-            publicOrderId: true,
-            state: true,
-            version: true,
-            quantityUnits: true,
-            reservedUnits: true,
-            holdPartnerRef: true,
-            releasePartnerRef: true,
-            frozenByDispute: true,
-            paidReportedAt: true,
-            createdAt: true,
-            buyer: { select: { publicRef: true } },
-            seller: { select: { publicRef: true } },
-            paymentClaim: { select: { bankRefMask: true, reportedAt: true } },
-            paymentProofs: {
-              orderBy: { createdAt: 'desc' },
-              select: {
-                id: true,
-                originalFilename: true,
-                mimeType: true,
-                sizeBytes: true,
-                scanState: true,
-                createdAt: true,
+    const [cases, totalCases] = await Promise.all([
+      prisma.disputeCase.findMany({
+        orderBy,
+        include: {
+          order: {
+            select: {
+              id: true,
+              publicOrderId: true,
+              state: true,
+              version: true,
+              quantityUnits: true,
+              reservedUnits: true,
+              holdPartnerRef: true,
+              releasePartnerRef: true,
+              frozenByDispute: true,
+              paidReportedAt: true,
+              createdAt: true,
+              buyer: { select: { publicRef: true } },
+              seller: { select: { publicRef: true } },
+              paymentClaim: { select: { bankRefMask: true, reportedAt: true } },
+              paymentProofs: {
+                orderBy: { createdAt: 'desc' },
+                select: {
+                  id: true,
+                  originalFilename: true,
+                  mimeType: true,
+                  sizeBytes: true,
+                  scanState: true,
+                  createdAt: true,
+                },
               },
+              messages: { orderBy: { createdAt: 'asc' }, take: 40 },
             },
-            messages: { orderBy: { createdAt: 'asc' }, take: 40 },
+          },
+          reviewer: { select: { id: true, publicRef: true, displayName: true } },
+          approver: { select: { id: true, publicRef: true, displayName: true } },
+          evidenceFiles: {
+            select: {
+              id: true,
+              originalFilename: true,
+              mimeType: true,
+              sizeBytes: true,
+              scanState: true,
+              createdAt: true,
+            },
           },
         },
-        reviewer: { select: { id: true, publicRef: true, displayName: true } },
-        approver: { select: { id: true, publicRef: true, displayName: true } },
-        evidenceFiles: {
-          select: {
-            id: true,
-            originalFilename: true,
-            mimeType: true,
-            sizeBytes: true,
-            scanState: true,
-            createdAt: true,
-          },
-        },
-      },
-      take: 60,
-    });
+        skip,
+        take: limit,
+      }),
+      prisma.disputeCase.count(),
+    ]);
 
     res.json({
       cases: cases.map((c) => {
@@ -456,6 +531,9 @@ opsRouter.get(
           created_utc: createdTimes.utc,
           created_ist: createdTimes.ist,
           response_deadline: c.responseDeadline.toISOString(),
+          next_update_at: c.nextUpdateAt?.toISOString() ?? null,
+          proposal_invalidated_at: c.proposalInvalidatedAt?.toISOString() ?? null,
+          invalidation_reason: c.invalidationReason,
           escalated_at: c.escalatedAt?.toISOString() ?? null,
           proposed_outcome: c.proposedOutcome,
           proposed_notes: c.proposedNotes,
@@ -524,6 +602,7 @@ opsRouter.get(
                 })),
         };
       }),
+      pagination: buildPaginationMeta(page, limit, totalCases),
     });
   })
 );
@@ -578,6 +657,55 @@ opsRouter.post(
       requestId,
     });
     return res.json({ status: updated?.status, resolution_summary: updated?.resolutionSummary });
+  })
+);
+
+// PRD Page 18 contract aliases: POST /cases/:id/proposals & POST /cases/:id/approvals
+opsRouter.post(
+  '/cases/:id/proposals',
+  requireStaff(['SUPPORT', 'COMPLIANCE', 'ADMIN']),
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const requestId = reqId(req);
+    const parsed = z
+      .object({
+        proposed_outcome: z.enum(['RELEASE', 'UNLOCK', 'CONTINUE_INVESTIGATION']),
+        notes: z.string().min(5).max(1000),
+      })
+      .parse(req.body);
+    const updated = await proposeCaseOutcomeService({
+      caseId: String(req.params.id),
+      reviewerId: actor.userId,
+      reviewerRole: actor.role,
+      proposedOutcome: parsed.proposed_outcome,
+      notes: parsed.notes,
+      requestId,
+    });
+    res.status(201).json({ id: updated.id, status: updated.status, proposed_outcome: updated.proposedOutcome });
+  })
+);
+
+opsRouter.post(
+  '/cases/:id/approvals',
+  requireStaff(['COMPLIANCE', 'ADMIN']),
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const requestId = reqId(req);
+    const parsed = z
+      .object({
+        expected_order_version: z.number().int().positive(),
+        resolution_summary: z.string().min(5).max(1000),
+      })
+      .parse(req.body);
+    const updated = await approveCaseOutcomeService({
+      caseId: String(req.params.id),
+      approverId: actor.userId,
+      approverRole: actor.role,
+      expectedOrderVersion: parsed.expected_order_version,
+      resolutionSummary: parsed.resolution_summary,
+      requestId,
+    });
+    res.json({ status: updated?.status, resolution_summary: updated?.resolutionSummary });
   })
 );
 
@@ -766,13 +894,31 @@ opsRouter.post(
   })
 );
 
+opsRouter.post(
+  '/treasury/reconcile',
+  requireStaff(['TREASURY', 'ADMIN']),
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const snap = await computeReconciliationSnapshot('MANUAL', actor.publicRef);
+    res.status(201).json({
+      id: snap.id,
+      kind: snap.kind,
+      custody_total: formatUsdt(snap.custodyTotalUnits, 2),
+      internal_total: formatUsdt(snap.internalTotalUnits, 2),
+      difference: formatUsdt(snap.differenceUnits, 6),
+      paused_movements: snap.pausedMovements,
+      created_at: snap.createdAt.toISOString(),
+    });
+  })
+);
+
 // Treasury — SUPPORT receives 403
 opsRouter.get(
   '/treasury',
   requireStaff(['TREASURY', 'ADMIN']),
   asyncHandler(async (_req, res) => {
     const cfg = await getActivePlatformConfig();
-    const [accounts, exceptions, withdrawalBacklog, unbalanced, sums] = await Promise.all([
+    const [accounts, exceptions, withdrawalBacklog, unbalanced, sums, snapshots] = await Promise.all([
       prisma.ledgerAccount.findMany(),
       prisma.treasuryException.findMany({ orderBy: { createdAt: 'desc' }, take: 40 }),
       prisma.withdrawalRequest.findMany({
@@ -787,6 +933,7 @@ opsRouter.get(
       prisma.$queryRaw<Array<{ accountId: string; computed: bigint }>>`
         SELECT "accountId", COALESCE(SUM("signedUnits"), 0) as computed FROM "Posting" GROUP BY "accountId"
       `,
+      prisma.reconciliationSnapshot.findMany({ orderBy: { createdAt: 'desc' }, take: 12 }),
     ]);
 
     const map = new Map(sums.map((r) => [r.accountId, BigInt(r.computed)]));
@@ -813,8 +960,15 @@ opsRouter.get(
     const custodyTotal = -(custodySettled + custodyPending) - outbound;
     const internalTotal = avail + resv + pend + fees;
     const diff = custodyTotal - internalTotal;
+    const treasuryWallet = env.APP_TREASURY_ADDRESS
+      ? {
+          address: env.APP_TREASURY_ADDRESS,
+          ...(await getTronWalletBalances(env.APP_TREASURY_ADDRESS)),
+        }
+      : null;
 
     res.json({
+      treasury_wallet: treasuryWallet,
       reconciliation: {
         asset: 'USDT',
         custody_held_total: formatUsdt(custodyTotal, 2),
@@ -849,6 +1003,16 @@ opsRouter.get(
         status: e.status,
         notes: e.notes,
         created_at: e.createdAt.toISOString(),
+      })),
+      snapshots: snapshots.map((s) => ({
+        id: s.id,
+        kind: s.kind,
+        custody_total: formatUsdt(s.custodyTotalUnits, 2),
+        internal_total: formatUsdt(s.internalTotalUnits, 2),
+        difference: formatUsdt(s.differenceUnits, 6),
+        paused_movements: s.pausedMovements,
+        owner_ref: s.ownerRef,
+        created_at: s.createdAt.toISOString(),
       })),
     });
   })
@@ -973,7 +1137,10 @@ opsRouter.get(
         required_confirmations: active.requiredConfirmations,
         enabled_network: active.enabledNetwork,
         enabled_payment_methods: active.enabledPaymentMethods,
+        onboarding_paused: active.onboardingPaused,
         trading_paused: active.tradingPaused,
+        deposits_paused: active.depositsPaused,
+        releases_paused: active.releasesPaused,
         withdrawals_paused: active.withdrawalsPaused,
         sandbox_mode: active.sandboxMode,
         live_trading_enabled: active.liveTradingEnabled,
@@ -1019,12 +1186,21 @@ opsRouter.post(
           required_confirmations: z.number().int().min(1).max(64).optional(),
           enabled_network: z.string().min(3).max(40).optional(),
           enabled_payment_methods: z.array(z.enum(['UPI', 'IMPS', 'NEFT', 'RTGS'])).min(1).optional(),
+          onboarding_paused: z.boolean().optional(),
           trading_paused: z.boolean(),
+          deposits_paused: z.boolean().optional(),
+          releases_paused: z.boolean().optional(),
           withdrawals_paused: z.boolean(),
           sandbox_mode: z.boolean(),
           live_trading_enabled: z.boolean(),
           tax_config_approved: z.boolean(),
           effective_at: z.string().datetime().optional(),
+          reason: z.string().min(4),
+        }),
+        z.object({
+          action: z.literal('SET_INCIDENT_SWITCH'),
+          switch_name: z.enum(['onboarding', 'trading', 'deposits', 'releases', 'withdrawals']),
+          paused: z.boolean(),
           reason: z.string().min(4),
         }),
         z.object({ action: z.literal('APPROVE_CONFIG'), config_id: z.string(), reason: z.string().min(4) }),
@@ -1069,6 +1245,31 @@ opsRouter.post(
       return res.json({ launch_checklist: updated, all_launch_gates_signed: areAllLaunchGatesSigned(updated) });
     }
 
+    if (parsed.action === 'SET_INCIDENT_SWITCH') {
+      const patch =
+        parsed.switch_name === 'onboarding'
+          ? { onboardingPaused: parsed.paused }
+          : parsed.switch_name === 'deposits'
+            ? { depositsPaused: parsed.paused }
+            : parsed.switch_name === 'releases'
+              ? { releasesPaused: parsed.paused }
+              : parsed.switch_name === 'withdrawals'
+                ? { withdrawalsPaused: parsed.paused }
+                : { tradingPaused: parsed.paused };
+      await prisma.platformConfig.update({ where: { id: active.id }, data: patch });
+      await recordAuditLog(prisma, {
+        requestId,
+        actorRole: actor.role,
+        actorId: actor.userId,
+        action: 'ADMIN_INCIDENT_SWITCH_SET',
+        targetType: 'PlatformConfig',
+        targetId: active.id,
+        reason: parsed.reason,
+        metadata: { switch_name: parsed.switch_name, paused: parsed.paused },
+      });
+      return res.json({ switch_name: parsed.switch_name, paused: parsed.paused });
+    }
+
     if (parsed.action === 'PROPOSE_CONFIG') {
       if (parsed.live_trading_enabled && !areAllLaunchGatesSigned(active.launchChecklistJson)) {
         throw new ApiError(422, 'LAUNCH_CHECKLIST_INCOMPLETE', 'All 4 launch checklist gates must be signed first');
@@ -1087,7 +1288,10 @@ opsRouter.post(
           requiredConfirmations: parsed.required_confirmations ?? active.requiredConfirmations,
           enabledNetwork: parsed.enabled_network ?? active.enabledNetwork,
           enabledPaymentMethods: parsed.enabled_payment_methods ?? active.enabledPaymentMethods,
+          onboardingPaused: parsed.onboarding_paused ?? active.onboardingPaused,
           tradingPaused: parsed.trading_paused,
+          depositsPaused: parsed.deposits_paused ?? active.depositsPaused,
+          releasesPaused: parsed.releases_paused ?? active.releasesPaused,
           withdrawalsPaused: parsed.withdrawals_paused,
           sandboxMode: parsed.sandbox_mode,
           liveTradingEnabled: parsed.live_trading_enabled,

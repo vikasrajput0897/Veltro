@@ -22,8 +22,6 @@ services:
         value: lax
       - key: SANDBOX_MODE
         value: "true"
-      - key: AUTO_SEED_SANDBOX
-        value: "true"
       - key: ENABLE_INLINE_OUTBOX_DISPATCH
         value: "true"
       - key: RUN_EMBEDDED_WORKER

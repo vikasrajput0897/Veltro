@@ -4,9 +4,10 @@ import React, { Suspense } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, Plus, Search } from 'lucide-react';
+import { ArrowRight, Download, Plus, Search } from 'lucide-react';
 import { MemberShell, useMemberProfile } from '@/components/MemberShell';
-import { apiFetch } from '@/lib/api-client';
+import { PaginationBar, type PaginationMeta } from '@/components/PaginationBar';
+import { apiDownload, apiFetch } from '@/lib/api-client';
 
 interface OrderSummary {
   id: string;
@@ -42,27 +43,32 @@ function OrdersListContent() {
   const orderIdFilter = searchParams.get('order_id') ?? '';
   const fromFilter = searchParams.get('from') ?? '';
   const toFilter = searchParams.get('to') ?? '';
+  const page = Math.max(1, Number(searchParams.get('page') ?? 1) || 1);
 
-  function updateFilters(patch: Record<string, string>) {
+  function updateFilters(patch: Record<string, string>, resetPage = true) {
     const next = new URLSearchParams(searchParams.toString());
     for (const [k, v] of Object.entries(patch)) {
       if (v) next.set(k, v);
       else next.delete(k);
     }
+    if (resetPage && !('page' in patch)) {
+      next.delete('page');
+    }
     router.replace(`/orders?${next.toString()}`);
   }
 
   const ordersQuery = useQuery({
-    queryKey: ['orders', tab, roleFilter, statusFilter, orderIdFilter, fromFilter, toFilter],
+    queryKey: ['orders', tab, roleFilter, statusFilter, orderIdFilter, fromFilter, toFilter, page],
     queryFn: () => {
-      const qs = new URLSearchParams({ tab });
+      const qs = new URLSearchParams({ tab, page: String(page), limit: '15' });
       if (roleFilter) qs.set('role', roleFilter);
       if (statusFilter) qs.set('status', statusFilter);
       if (orderIdFilter) qs.set('order_id', orderIdFilter);
       if (fromFilter) qs.set('from', fromFilter);
       if (toFilter) qs.set('to', toFilter);
-      return apiFetch<{ orders: OrderSummary[] }>(`/v1/orders?${qs.toString()}`);
+      return apiFetch<{ orders: OrderSummary[]; pagination?: PaginationMeta }>(`/v1/orders?${qs.toString()}`);
     },
+    placeholderData: (prev) => prev,
   });
 
   const currentQuery = searchParams.toString();
@@ -79,18 +85,33 @@ function OrdersListContent() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const qs = new URLSearchParams({ tab });
+                if (roleFilter) qs.set('role', roleFilter);
+                if (statusFilter) qs.set('status', statusFilter);
+                if (fromFilter) qs.set('from', fromFilter);
+                if (toFilter) qs.set('to', toFilter);
+                void apiDownload(`/v1/orders/export?${qs.toString()}`, 'veltro-orders.csv');
+              }}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-brand-border bg-brand-surface px-4 text-sm font-medium text-slate-200 transition hover:bg-brand-elevated"
+            >
+              <Download className="h-4 w-4 text-emerald-400" />
+              Export CSV
+            </button>
             <Link
               href="/buy"
-              className="inline-flex min-h-[44px] items-center rounded-xl border border-brand-border bg-brand-surface px-4 text-sm font-medium text-slate-200 transition hover:bg-brand-elevated"
+              className="inline-flex min-h-[44px] items-center rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
             >
               Buy USDT
             </Link>
             <Link
-              href="/bids/new?side=sell"
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
+              href="/sell"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-brand-border bg-brand-surface px-4 text-sm font-medium text-slate-200 transition hover:bg-brand-elevated"
             >
               <Plus className="h-4 w-4" />
-              List USDT to Sell
+              Create Sell Bid
             </Link>
           </div>
         </div>
@@ -155,14 +176,16 @@ function OrdersListContent() {
               className="mt-1 min-h-[44px] w-full rounded-xl border border-brand-border bg-brand-elevated px-2.5 text-sm text-slate-100"
             >
               <option value="">All in Tab</option>
-              <option value="RESERVING">RESERVING</option>
+              <option value="LOCK_PENDING">LOCK_PENDING</option>
+              <option value="LOCK_FAILED">LOCK_FAILED</option>
               <option value="AWAITING_PAYMENT">AWAITING_PAYMENT</option>
-              <option value="PAYMENT_REPORTED">PAYMENT_REPORTED</option>
-              <option value="RELEASING">RELEASING</option>
+              <option value="PAYMENT_REVIEW">PAYMENT_REVIEW</option>
+              <option value="PAID_CLAIMED">PAID_CLAIMED</option>
+              <option value="RELEASE_PENDING">RELEASE_PENDING</option>
+              <option value="UNLOCK_PENDING">UNLOCK_PENDING</option>
+              <option value="DISPUTED">DISPUTED</option>
               <option value="COMPLETED">COMPLETED</option>
               <option value="CANCELLED">CANCELLED</option>
-              <option value="EXPIRED">EXPIRED</option>
-              <option value="DISPUTED">DISPUTED</option>
             </select>
           </div>
           <div>
@@ -237,6 +260,14 @@ function OrdersListContent() {
                 </div>
               </Link>
             ))}
+            <div className="overflow-hidden rounded-2xl border border-brand-border bg-brand-surface">
+              <PaginationBar
+                pagination={ordersQuery.data?.pagination}
+                onPageChange={(nextPage) => updateFilters({ page: String(nextPage) }, false)}
+                isFetching={ordersQuery.isFetching}
+                itemLabel="orders"
+              />
+            </div>
           </div>
         )}
       </div>

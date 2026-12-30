@@ -77,12 +77,15 @@ export default function AccountPage() {
     expires_at: string;
   } | null>(null);
 
-  const [methodType, setMethodType] = useState<'UPI' | 'IMPS' | 'NEFT'>('UPI');
+  const [methodType, setMethodType] = useState<'UPI' | 'IMPS' | 'NEFT' | 'RTGS'>('UPI');
   const [beneficiaryName, setBeneficiaryName] = useState('');
-  const [accountDetails, setAccountDetails] = useState('');
+  const [upiId, setUpiId] = useState('');
+  const [accountNumber, setAccountNumber] = useState('');
+  const [ifscCode, setIfscCode] = useState('');
   const [replaceMethodId, setReplaceMethodId] = useState<string | null>(null);
   const [bankChallengeOpen, setBankChallengeOpen] = useState(false);
   const [totpCode, setTotpCode] = useState('');
+  const [aliasInput, setAliasInput] = useState('');
 
   const kycQuery = useQuery({
     queryKey: ['member', 'kyc'],
@@ -200,21 +203,47 @@ export default function AccountPage() {
     onError: (e) => setErrMsg(e instanceof Error ? e.message : 'KYC simulation failed'),
   });
 
+  function buildFormattedAccountDetails(): string | null {
+    if (methodType === 'UPI') {
+      const cleanUpi = upiId.trim();
+      if (!/^[\w.-]+@[\w.-]+$/.test(cleanUpi)) {
+        setErrMsg('Enter a valid UPI ID (for example: name@okicici).');
+        return null;
+      }
+      return cleanUpi;
+    }
+    const cleanAcct = accountNumber.trim().replace(/\s+/g, '');
+    const cleanIfsc = ifscCode.trim().toUpperCase();
+    if (!/^\d{6,20}$/.test(cleanAcct)) {
+      setErrMsg('Enter a valid bank account number (6–20 digits).');
+      return null;
+    }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+      setErrMsg('Enter a valid 11-character IFSC code (for example: HDFC0000240).');
+      return null;
+    }
+    return `${cleanIfsc} / ${cleanAcct}`;
+  }
+
   async function handleAddMethod(e: React.FormEvent) {
     e.preventDefault();
     setErrMsg(null);
+    const formatted = buildFormattedAccountDetails();
+    if (!formatted) return;
     try {
       await apiFetch('/v1/payment-methods', {
         method: 'POST',
         body: JSON.stringify({
           method_type: methodType,
           beneficiary_name: beneficiaryName,
-          account_details: accountDetails,
+          account_details: formatted,
         }),
       });
       setBeneficiaryName('');
-      setAccountDetails('');
-      setNotice('Payment method saved.');
+      setUpiId('');
+      setAccountNumber('');
+      setIfscCode('');
+      setNotice('Payment method saved and active for P2P transactions.');
       reloadMe();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Unable to save payment method');
@@ -225,18 +254,22 @@ export default function AccountPage() {
     if (!replaceMethodId) return;
     setBankChallengeOpen(false);
     setErrMsg(null);
+    const formatted = buildFormattedAccountDetails();
+    if (!formatted) return;
     try {
       await apiFetch(`/v1/payment-methods/${replaceMethodId}/replace`, {
         method: 'POST',
         body: JSON.stringify({
           beneficiary_name: beneficiaryName,
-          account_details: accountDetails,
+          account_details: formatted,
           challenge_id: challengeId,
         }),
       });
       setReplaceMethodId(null);
       setBeneficiaryName('');
-      setAccountDetails('');
+      setUpiId('');
+      setAccountNumber('');
+      setIfscCode('');
       setNotice('Bank method replaced. Existing orders unchanged; 24h withdrawal hold applied.');
       reloadMe();
     } catch (err) {
@@ -250,10 +283,10 @@ export default function AccountPage() {
         method: 'PATCH',
         body: JSON.stringify({
           expected_version: bid.version,
-          status: nextStatus,
+          status: nextStatus === 'CLOSED' ? 'ARCHIVED' : nextStatus,
         }),
       });
-      setNotice(`Bid ${bid.bid_id} updated to ${nextStatus}.`);
+      setNotice(`Bid ${bid.bid_id} updated.`);
       void queryClient.invalidateQueries({ queryKey: ['market', 'my-bids'] });
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Unable to update bid');
@@ -292,7 +325,9 @@ export default function AccountPage() {
         <nav aria-label="Account sections" className="grid gap-2 sm:grid-cols-3 lg:grid-cols-4">
           {[
             { href: '#profile', label: 'Profile', actionNeeded: false },
-            { href: '#identity', label: 'Identity Verification', actionNeeded: reqActions.has('COMPLETE_KYC') },
+            ...(meData?.require_kyc !== false
+              ? [{ href: '#identity', label: 'Identity Verification', actionNeeded: reqActions.has('COMPLETE_KYC') }]
+              : []),
             { href: '#bank-methods', label: 'Bank Payment Methods', actionNeeded: reqActions.has('ADD_BANK_METHOD') },
             { href: '#buyer-bids', label: 'Buyer & My Bids', actionNeeded: false },
             { href: '#security-2fa', label: '2FA & Passkey', actionNeeded: reqActions.has('ENABLE_AUTHENTICATOR') },
@@ -347,14 +382,48 @@ export default function AccountPage() {
                 <div className="mt-0.5 font-mono text-slate-200">{meData.user.phone_mask}</div>
               </div>
               <div>
+                <div className="text-xs text-brand-muted">Public Alias (shown on offers)</div>
+                <form
+                  className="mt-0.5 flex gap-1.5"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    try {
+                      await apiFetch('/v1/profile/alias', {
+                        method: 'POST',
+                        body: JSON.stringify({ alias: aliasInput || meData.user.public_alias }),
+                      });
+                      setNotice('Public merchant alias updated.');
+                      reloadMe();
+                    } catch (err) {
+                      setErrMsg(err instanceof Error ? err.message : 'Alias update failed');
+                    }
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={aliasInput}
+                    onChange={(e) => setAliasInput(e.target.value)}
+                    placeholder={meData.user.public_alias ?? meData.user.public_ref}
+                    className="min-h-[36px] w-32 rounded-lg border border-brand-border bg-brand-elevated px-2 font-mono text-xs text-slate-100"
+                  />
+                  <button type="submit" className="min-h-[36px] rounded-lg bg-emerald-500 px-2.5 text-xs font-semibold text-slate-950">
+                    Save
+                  </button>
+                </form>
+              </div>
+              <div>
                 <div className="text-xs text-brand-muted">Account Status</div>
                 <div className="mt-0.5 font-semibold text-slate-100">{meData.user.status}</div>
+                {meData.user.pending_kyc_ref && (
+                  <div className="mt-0.5 font-mono text-[11px] text-amber-300">KYC Ref: {meData.user.pending_kyc_ref}</div>
+                )}
               </div>
             </div>
           </section>
         )}
 
-        {/* 2. Identity Verification + Status History */}
+        {/* 2. Identity Verification + Status History (shown only when REQUIRE_KYC=true) */}
+        {meData?.require_kyc !== false && (
         <section id="identity" className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-slate-100">
@@ -450,6 +519,7 @@ export default function AccountPage() {
             </div>
           )}
         </section>
+        )}
 
         {/* 3. Bank Payment Methods */}
         <section id="bank-methods" className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-6">
@@ -467,6 +537,7 @@ export default function AccountPage() {
             <strong className="text-slate-100">Versioned Replacement Notice:</strong> Replacing a bank method creates a new version for future trades only. Existing open orders keep their locked payment instructions and trigger a configurable 24h withdrawal hold.
           </div>
 
+          {meData?.require_kyc !== false && (
           <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] p-4">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
               <QrCode className="h-4 w-4 text-emerald-400" />
@@ -539,6 +610,7 @@ export default function AccountPage() {
               </div>
             )}
           </div>
+          )}
 
           <div className="space-y-2">
             {meData?.payment_methods.map((m) => (
@@ -588,50 +660,112 @@ export default function AccountPage() {
               replaceMethodId
                 ? (e) => {
                     e.preventDefault();
+                    if (!buildFormattedAccountDetails()) return;
                     setBankChallengeOpen(true);
                   }
                 : handleAddMethod
             }
-            className="grid gap-3 rounded-xl border border-brand-border bg-brand-elevated/60 p-4 sm:grid-cols-4"
+            className="space-y-3 rounded-xl border border-[#1E2329] bg-[#14181D] p-4"
           >
-            <select
-              value={methodType}
-              disabled={Boolean(replaceMethodId)}
-              onChange={(e) => setMethodType(e.target.value as 'UPI' | 'IMPS' | 'NEFT')}
-              className="min-h-[44px] rounded-xl border border-brand-border bg-brand-surface px-3 text-sm text-slate-100"
-            >
-              <option value="UPI">UPI</option>
-              <option value="IMPS">IMPS</option>
-              <option value="NEFT">NEFT</option>
-            </select>
-            <input
-              type="text"
-              placeholder="Beneficiary Name"
-              value={beneficiaryName}
-              onChange={(e) => setBeneficiaryName(e.target.value)}
-              required
-              className="min-h-[44px] rounded-xl border border-brand-border bg-brand-surface px-3 text-sm text-slate-100 placeholder-slate-500"
-            />
-            <input
-              type="text"
-              placeholder="UPI ID or Account"
-              value={accountDetails}
-              onChange={(e) => setAccountDetails(e.target.value)}
-              required
-              className="min-h-[44px] rounded-xl border border-brand-border bg-brand-surface px-3 text-sm text-slate-100 placeholder-slate-500"
-            />
-            <div className="flex gap-2">
+            <div className="text-xs font-semibold uppercase tracking-wider text-[#0ECB81]">
+              {replaceMethodId ? 'Replace Payment Method' : 'Add Payment Method (UPI ID or Bank Account + IFSC)'}
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="pm-type" className="block text-[11px] font-medium uppercase tracking-wider text-[#848E9C]">
+                  Method Type
+                </label>
+                <select
+                  id="pm-type"
+                  value={methodType}
+                  disabled={Boolean(replaceMethodId)}
+                  onChange={(e) => setMethodType(e.target.value as 'UPI' | 'IMPS' | 'NEFT' | 'RTGS')}
+                  className="mt-1 min-h-[44px] w-full rounded-xl border border-[#1E2329] bg-[#0B0E11] px-3 text-sm text-white"
+                >
+                  <option value="UPI">UPI (UPI ID)</option>
+                  <option value="IMPS">IMPS (Account + IFSC)</option>
+                  <option value="NEFT">NEFT (Account + IFSC)</option>
+                  <option value="RTGS">RTGS (Account + IFSC)</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="pm-name" className="block text-[11px] font-medium uppercase tracking-wider text-[#848E9C]">
+                  Account Holder Name
+                </label>
+                <input
+                  id="pm-name"
+                  type="text"
+                  placeholder="Name on bank / UPI account"
+                  value={beneficiaryName}
+                  onChange={(e) => setBeneficiaryName(e.target.value)}
+                  required
+                  className="mt-1 min-h-[44px] w-full rounded-xl border border-[#1E2329] bg-[#0B0E11] px-3 text-sm text-white placeholder-[#5E6673]"
+                />
+              </div>
+            </div>
+
+            {methodType === 'UPI' ? (
+              <div>
+                <label htmlFor="pm-upi" className="block text-[11px] font-medium uppercase tracking-wider text-[#848E9C]">
+                  UPI ID (VPA)
+                </label>
+                <input
+                  id="pm-upi"
+                  type="text"
+                  placeholder="yourname@okicici"
+                  value={upiId}
+                  onChange={(e) => setUpiId(e.target.value)}
+                  required
+                  className="mt-1 min-h-[44px] w-full rounded-xl border border-[#1E2329] bg-[#0B0E11] px-3 font-mono text-sm text-white placeholder-[#5E6673]"
+                />
+              </div>
+            ) : (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="pm-acct" className="block text-[11px] font-medium uppercase tracking-wider text-[#848E9C]">
+                    Account Number
+                  </label>
+                  <input
+                    id="pm-acct"
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="e.g. 50100482914821"
+                    value={accountNumber}
+                    onChange={(e) => setAccountNumber(e.target.value)}
+                    required
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-[#1E2329] bg-[#0B0E11] px-3 font-mono text-sm text-white placeholder-[#5E6673]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="pm-ifsc" className="block text-[11px] font-medium uppercase tracking-wider text-[#848E9C]">
+                    IFSC Code
+                  </label>
+                  <input
+                    id="pm-ifsc"
+                    type="text"
+                    maxLength={11}
+                    placeholder="e.g. HDFC0000240"
+                    value={ifscCode}
+                    onChange={(e) => setIfscCode(e.target.value.toUpperCase())}
+                    required
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-[#1E2329] bg-[#0B0E11] px-3 font-mono uppercase text-sm text-white placeholder-[#5E6673]"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex gap-2 pt-1">
               <button
                 type="submit"
-                className="min-h-[44px] flex-1 rounded-xl bg-emerald-500 px-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
+                className="min-h-[44px] rounded-xl bg-[#0ECB81] px-5 text-sm font-bold text-black transition hover:bg-[#16D98F]"
               >
-                {replaceMethodId ? 'Challenge & Replace' : 'Add Method'}
+                {replaceMethodId ? 'Challenge & Replace' : 'Save Payment Method'}
               </button>
               {replaceMethodId && (
                 <button
                   type="button"
                   onClick={() => setReplaceMethodId(null)}
-                  className="min-h-[44px] rounded-xl border border-brand-border bg-brand-surface px-3 text-xs font-medium text-slate-200"
+                  className="min-h-[44px] rounded-xl border border-[#1E2329] bg-[#0B0E11] px-4 text-xs font-medium text-white"
                 >
                   Cancel
                 </button>
@@ -640,54 +774,22 @@ export default function AccountPage() {
           </form>
         </section>
 
-        {/* 4. My P2P Ads & Buyer Permissions */}
+        {/* 4. My Sell Bids */}
         <section id="buyer-bids" className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-semibold text-slate-100">My P2P Ads &amp; Buyer Permissions</h2>
+              <h2 className="text-lg font-semibold text-slate-100">My Sell USDT Bids</h2>
               <p className="text-sm text-brand-muted">
-                Buyer Status: <strong className="text-slate-200">{meData?.buyer_profile?.approval_status ?? 'NOT_APPLIED'}</strong>
-                {meData?.buyer_profile && ` · Daily limit ₹${meData.buyer_profile.daily_exposure_inr}`}
+                Only Sell USDT bids are enabled. Creating a bid locks your USDT and deducts a 0.50% fee upfront.
               </p>
             </div>
-            <div className="flex flex-wrap gap-2">
-              {meData?.user.kyc_status === 'APPROVED' && (
-                <Link
-                  href="/bids/new?side=sell"
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
-                >
-                  <Plus className="h-4 w-4" />
-                  Post Sell Ad
-                </Link>
-              )}
-              {meData?.buyer_profile?.approval_status === 'APPROVED' ? (
-                <Link
-                  href="/bids/new?side=buy"
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 text-sm font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
-                >
-                  <Plus className="h-4 w-4" />
-                  Post Buy Bid
-                </Link>
-              ) : (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await apiFetch('/v1/buyer-profile/apply', {
-                        method: 'POST',
-                        body: JSON.stringify({ permitted_methods: ['UPI', 'IMPS'] }),
-                      });
-                      setNotice('Buyer application submitted for compliance review.');
-                    } catch (e) {
-                      setErrMsg(e instanceof Error ? e.message : 'Failed');
-                    }
-                  }}
-                  className="min-h-[44px] rounded-xl border border-brand-border bg-brand-elevated px-4 text-sm font-medium text-slate-200 transition hover:bg-[#1F2735]"
-                >
-                  Apply for Buyer Access
-                </button>
-              )}
-            </div>
+            <Link
+              href="/sell"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#0ECB81] px-4 text-sm font-bold text-black hover:bg-[#16D98F]"
+            >
+              <Plus className="h-4 w-4" />
+              Manage Sell Bids
+            </Link>
           </div>
 
           {myBidsQuery.data?.bids?.map((b) => (

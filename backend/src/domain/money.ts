@@ -1,5 +1,6 @@
 export const USDT_DECIMALS = 6;
 export const USDT_SCALE = 1_000_000n;
+export const MIN_TRADE_USDT_UNITS = 1_000_000n; // Minimum 1.00 USDT for both buying and selling
 export const TOKEN_QUOTE_STEP_UNITS = 10_000n; // 0.01 USDT step when flooring from INR
 export const PAISE_SCALE = 100n;
 export const RATE_DECIMALS = 4;
@@ -82,10 +83,40 @@ export function divRoundHalfUp(numerator: bigint, denominator: bigint): bigint {
   return remainder * 2n >= denominator ? quotient + 1n : quotient;
 }
 
+export function calculateBuyFeeUnits(quantityUnits: bigint, buyerFeeBps: number): {
+  buyerFeeUnits: bigint;
+  netReceiveUnits: bigint;
+} {
+  if (quantityUnits <= 0n) throw new MoneyError('Quantity must be positive');
+  if (buyerFeeBps < 0) throw new MoneyError('Buyer fee basis points cannot be negative');
+  const buyerFeeUnits = divRoundHalfUp(quantityUnits * BigInt(buyerFeeBps), 10_000n);
+  return {
+    buyerFeeUnits,
+    netReceiveUnits: quantityUnits - buyerFeeUnits,
+  };
+}
+
 export function computeGrossPaise(quantityUnits: bigint, rateStr: string): bigint {
   if (quantityUnits <= 0n) throw new MoneyError('Quantity must be positive');
   const rateScaled = parseRateToScaled(rateStr);
   return divRoundHalfUp(quantityUnits * rateScaled, GROSS_DENOM);
+}
+
+export function ceilUsdtFromPaise(
+  targetPaise: bigint,
+  rateStr: string,
+  stepUnits: bigint = TOKEN_QUOTE_STEP_UNITS
+): { quantityUnits: bigint; recalculatedGrossPaise: bigint } {
+  if (targetPaise <= 0n) throw new MoneyError('INR amount must be positive');
+  const rateScaled = parseRateToScaled(rateStr);
+  const numerator = targetPaise * GROSS_DENOM;
+  const rawUnits = (numerator + rateScaled - 1n) / rateScaled;
+  const quantityUnits = ((rawUnits + stepUnits - 1n) / stepUnits) * stepUnits;
+  if (quantityUnits <= 0n) {
+    throw new MoneyError('INR amount is too small for minimum supported token precision');
+  }
+  const recalculatedGrossPaise = computeGrossPaise(quantityUnits, rateStr);
+  return { quantityUnits, recalculatedGrossPaise };
 }
 
 export function floorUsdtFromPaise(
@@ -118,6 +149,7 @@ export interface QuoteMathResult {
   grossPaise: bigint;
   withholdingPaise: bigint;
   expectedPaise: bigint;
+  netEffectivePaisePerUsdt: bigint;
 }
 
 export function calculateQuoteAmounts(input: QuoteMathInput): QuoteMathResult {
@@ -133,6 +165,7 @@ export function calculateQuoteAmounts(input: QuoteMathInput): QuoteMathResult {
   const requiredUnits = input.quantityUnits + feeUnits;
   const withholdingPaise = divRoundHalfUp(grossPaise * BigInt(input.withholdingBps), 10_000n);
   const expectedPaise = grossPaise - withholdingPaise;
+  const netEffectivePaisePerUsdt = divRoundHalfUp(expectedPaise * 1_000_000n, requiredUnits);
 
   return {
     quantityUnits: input.quantityUnits,
@@ -141,5 +174,6 @@ export function calculateQuoteAmounts(input: QuoteMathInput): QuoteMathResult {
     grossPaise,
     withholdingPaise,
     expectedPaise,
+    netEffectivePaisePerUsdt,
   };
 }

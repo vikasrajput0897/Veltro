@@ -68,7 +68,10 @@ export async function getActivePlatformConfig() {
       enabledNetwork: 'TRON_TRC20',
       tokenContract: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
       enabledPaymentMethods: ['UPI', 'IMPS', 'NEFT'],
+      onboardingPaused: false,
       tradingPaused: false,
+      depositsPaused: false,
+      releasesPaused: false,
       withdrawalsPaused: false,
       sandboxMode: true,
       liveTradingEnabled: false,
@@ -100,6 +103,30 @@ export async function assertTradingAllowed(options: { allowExistingSettlement?: 
   }
   if (!cfg.sandboxMode && !cfg.liveTradingEnabled) {
     throw new ApiError(403, 'LIVE_TRADING_DISABLED', 'Live trading disabled until launch checklist is signed');
+  }
+  return cfg;
+}
+
+export async function assertOnboardingAllowed() {
+  const cfg = await getActivePlatformConfig();
+  if (cfg.onboardingPaused) {
+    throw new ApiError(503, 'ONBOARDING_PAUSED', 'New member onboarding is temporarily paused by operations');
+  }
+  return cfg;
+}
+
+export async function assertDepositsAllowed() {
+  const cfg = await getActivePlatformConfig();
+  if (cfg.depositsPaused) {
+    throw new ApiError(503, 'DEPOSITS_PAUSED', 'Deposits are temporarily paused by operations');
+  }
+  return cfg;
+}
+
+export async function assertReleasesAllowed() {
+  const cfg = await getActivePlatformConfig();
+  if (cfg.releasesPaused) {
+    throw new ApiError(503, 'RELEASES_PAUSED', 'USDT releases are temporarily paused by operations; holds remain protected');
   }
   return cfg;
 }

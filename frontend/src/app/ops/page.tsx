@@ -39,6 +39,9 @@ interface CaseItem {
   created_utc: string | null;
   created_ist: string | null;
   response_deadline: string;
+  next_update_at?: string | null;
+  proposal_invalidated_at?: string | null;
+  invalidation_reason?: string | null;
   escalated_at: string | null;
   proposed_outcome: string | null;
   proposed_notes: string | null;
@@ -154,6 +157,7 @@ export default function OpsConsolePage() {
   const [enabledMethods, setEnabledMethods] = useState<string[]>(['UPI', 'IMPS', 'NEFT']);
   const [pauseTrading, setPauseTrading] = useState(false);
   const [pauseWithdrawals, setPauseWithdrawals] = useState(false);
+  const [noPayNotes, setNoPayNotes] = useState('Verified bank rail statement: no credit received after window.');
   const [effectiveAtInput, setEffectiveAtInput] = useState('');
   const [configReason, setConfigReason] = useState('Scheduled operational fee & limits review');
 
@@ -197,8 +201,31 @@ export default function OpsConsolePage() {
     queryFn: () =>
       apiFetch<{
         cards: { active_orders: number; overdue_payments: number; disputed_value_inr: string; withdrawal_backlog: number; unmatched_balances: number };
-        pilot_metrics: { completion_ratio_pct: number; disputes_per_100_orders: number; median_reported_to_release_sec: number; aged_holds_gt_1h: number };
-        system_health: { data_freshness: string; postgres: string; custody_partner: string; outbox_backlog: number; trading_paused: boolean; withdrawals_paused: boolean; sandbox_mode: boolean; live_trading_enabled: boolean };
+        pilot_metrics: {
+          completion_ratio_pct: number;
+          disputes_per_100_orders: number;
+          disputes_per_100_holds?: number;
+          median_reported_to_release_sec: number;
+          aged_holds_gt_1h: number;
+          quotes_created?: number;
+          confirmed_holds?: number;
+          completed_trades?: number;
+          oldest_open_case_minutes?: number;
+          ledger_diff_usdt?: string;
+        };
+        system_health: {
+          data_freshness: string;
+          postgres: string;
+          custody_partner: string;
+          outbox_backlog: number;
+          onboarding_paused?: boolean;
+          trading_paused: boolean;
+          deposits_paused?: boolean;
+          releases_paused?: boolean;
+          withdrawals_paused: boolean;
+          sandbox_mode: boolean;
+          live_trading_enabled: boolean;
+        };
         providers: Record<string, Record<string, unknown>>;
       }>('/v1/ops/overview'),
     enabled: Boolean(staff),
@@ -276,6 +303,7 @@ export default function OpsConsolePage() {
           created_at: string;
         }>;
         exceptions: Array<{ id: string; kind: string; reference: string; amount: string; status: string; notes: string | null }>;
+        snapshots?: Array<{ id: string; kind: string; custody_total: string; internal_total: string; difference: string; paused_movements: boolean; created_at: string }>;
       }>('/v1/ops/treasury'),
     enabled: Boolean(staff) && tab === 'treasury',
     retry: false,
@@ -295,7 +323,10 @@ export default function OpsConsolePage() {
           required_confirmations: number;
           enabled_network: string;
           enabled_payment_methods: string[];
+          onboarding_paused?: boolean;
           trading_paused: boolean;
+          deposits_paused?: boolean;
+          releases_paused?: boolean;
           withdrawals_paused: boolean;
           sandbox_mode: boolean;
           live_trading_enabled: boolean;
@@ -312,7 +343,10 @@ export default function OpsConsolePage() {
           withholding_bps: number;
           withdrawal_fee_usdt: string;
           enabled_payment_methods: string[];
+          onboarding_paused?: boolean;
           trading_paused: boolean;
+          deposits_paused?: boolean;
+          releases_paused?: boolean;
           withdrawals_paused: boolean;
           effective_at: string;
           proposed_by_id: string | null;
@@ -620,18 +654,22 @@ export default function OpsConsolePage() {
                   </div>
                 </div>
                 <div className="space-y-2.5 rounded-2xl border border-brand-border bg-brand-surface p-5 text-sm text-slate-300">
-                  <h2 className="font-semibold text-slate-100">Pilot &amp; SLA Metrics</h2>
+                  <h2 className="font-semibold text-slate-100">Pilot &amp; SLA Metrics (A06 — No PII)</h2>
+                  <div className="tabular-nums">
+                    Funnel: <strong className="text-slate-100">{overviewQuery.data.pilot_metrics.quotes_created ?? 0} quotes → {overviewQuery.data.pilot_metrics.confirmed_holds ?? 0} holds → {overviewQuery.data.pilot_metrics.completed_trades ?? 0} completed</strong>
+                  </div>
                   <div className="tabular-nums">
                     Completion Ratio: <strong className="text-slate-100">{overviewQuery.data.pilot_metrics.completion_ratio_pct}%</strong>
                   </div>
                   <div className="tabular-nums">
-                    Disputes / 100 Orders: <strong className="text-slate-100">{overviewQuery.data.pilot_metrics.disputes_per_100_orders}</strong>
+                    Disputes / 100 Holds: <strong className="text-slate-100">{overviewQuery.data.pilot_metrics.disputes_per_100_holds ?? overviewQuery.data.pilot_metrics.disputes_per_100_orders}</strong>
                   </div>
                   <div className="tabular-nums">
-                    Median Reported-to-Release: <strong className="text-slate-100">{overviewQuery.data.pilot_metrics.median_reported_to_release_sec}s</strong>
+                    Median Claim-to-Release: <strong className="text-slate-100">{overviewQuery.data.pilot_metrics.median_reported_to_release_sec}s</strong>
                   </div>
                   <div className="tabular-nums">
-                    Aged Holds (&gt;1h): <strong className="text-slate-100">{overviewQuery.data.pilot_metrics.aged_holds_gt_1h}</strong>
+                    Oldest Open Case: <strong className="text-slate-100">{overviewQuery.data.pilot_metrics.oldest_open_case_minutes ?? 0}m</strong> · Ledger Diff:{' '}
+                    <strong className="font-mono text-emerald-300">{overviewQuery.data.pilot_metrics.ledger_diff_usdt ?? '0.000000'} USDT</strong>
                   </div>
                 </div>
               </div>
@@ -643,7 +681,7 @@ export default function OpsConsolePage() {
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h1 className="text-xl font-semibold text-slate-50">
-                  Dispute Case Queue (30-min First Review SLA)
+                  Dispute Case Queue (15-min Ack / 4h Update SLA)
                 </h1>
                 <div className="flex gap-2">
                   {(['age', 'amount', 'risk'] as const).map((s) => (
@@ -760,6 +798,16 @@ export default function OpsConsolePage() {
                         </p>
                       </div>
 
+                      {activeCase.invalidation_reason && (
+                        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs font-medium text-rose-200">
+                          Previous approval invalidated: {activeCase.invalidation_reason}
+                        </div>
+                      )}
+                      {activeCase.next_update_at && (
+                        <div className="text-xs text-amber-200">
+                          Customer next update deadline: {new Date(activeCase.next_update_at).toLocaleString('en-IN')}
+                        </div>
+                      )}
                       {/* Timeline */}
                       <div className="space-y-2">
                         <div className="text-xs font-semibold uppercase tracking-wider text-brand-muted">
@@ -1116,6 +1164,39 @@ export default function OpsConsolePage() {
                 </p>
                 {selectedSupportOrder ? (
                   <div className="space-y-3">
+                    {selectedSupportOrder.state === 'PAYMENT_REVIEW' && (
+                      <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
+                        <div className="font-semibold text-amber-200">Documented No-Payment Unlock (Compliance / Treasury / Admin)</div>
+                        <textarea
+                          rows={2}
+                          value={noPayNotes}
+                          onChange={(e) => setNoPayNotes(e.target.value)}
+                          placeholder="Document no-payment check under rail policy..."
+                          className="w-full rounded-lg border border-brand-border bg-brand-surface p-2 text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await apiFetch(`/v1/ops/orders/${selectedSupportOrder.id}/no-payment-unlock`, {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  check_notes: noPayNotes,
+                                  expected_version: selectedSupportOrder.version,
+                                }),
+                              });
+                              setNotice(`Approved no-payment unlock for ${selectedSupportOrder.order_id}.`);
+                              void ordersQuery.refetch();
+                            } catch (e) {
+                              setActionErr(e instanceof Error ? e.message : 'Unlock forbidden');
+                            }
+                          }}
+                          className="min-h-[40px] w-full rounded-lg bg-amber-500 px-3 font-semibold text-slate-950"
+                        >
+                          Approve No-Payment Unlock → UNLOCK_PENDING
+                        </button>
+                      </div>
+                    )}
                     <div className="space-y-1 rounded-xl border border-brand-border bg-brand-elevated/60 p-3 text-xs text-slate-300">
                       <div>Payment Ref Mask: <code className="font-mono text-slate-100">{selectedSupportOrder.payment_ref_mask ?? '—'}</code></div>
                       <div>Seller Bank Mask: <code className="font-mono text-slate-100">{selectedSupportOrder.seller_bank_mask ?? '—'}</code></div>
@@ -1170,6 +1251,7 @@ export default function OpsConsolePage() {
                       <option value="MISSING_CREDIT">Missing credit</option>
                       <option value="WRONG_AMOUNT">Wrong amount</option>
                       <option value="NAME_MISMATCH">Name mismatch</option>
+                      <option value="PAID_UNRELEASED">Paid, but unreleased</option>
                       <option value="LATE_TRANSFER">Late transfer</option>
                       <option value="SUSPECTED_FRAUD">Suspected fraud</option>
                       <option value="OTHER">Other</option>
@@ -1382,23 +1464,36 @@ export default function OpsConsolePage() {
               <div className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <h2 className="text-lg font-semibold text-slate-100">Custody vs Internal Ledger Reconciliation</h2>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await apiFetch('/v1/ops/treasury', {
-                        method: 'POST',
-                        body: JSON.stringify({
-                          action: 'PAUSE_WITHDRAWALS',
-                          paused: !Boolean(treasuryQuery.data?.reconciliation.withdrawals_paused),
-                          reason: 'Treasury circuit breaker',
-                        }),
-                      });
-                      void treasuryQuery.refetch();
-                    }}
-                    className="min-h-[44px] rounded-xl bg-amber-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-amber-400"
-                  >
-                    {treasuryQuery.data.reconciliation.withdrawals_paused ? 'Resume Withdrawals' : 'Pause Withdrawals'}
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await apiFetch('/v1/ops/treasury/reconcile', { method: 'POST' });
+                        setNotice('Manual reconciliation snapshot recorded.');
+                        void treasuryQuery.refetch();
+                      }}
+                      className="min-h-[44px] rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 text-xs font-semibold text-emerald-300"
+                    >
+                      Run Snapshot
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await apiFetch('/v1/ops/treasury', {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            action: 'PAUSE_WITHDRAWALS',
+                            paused: !Boolean(treasuryQuery.data?.reconciliation.withdrawals_paused),
+                            reason: 'Treasury circuit breaker',
+                          }),
+                        });
+                        void treasuryQuery.refetch();
+                      }}
+                      className="min-h-[44px] rounded-xl bg-amber-500 px-4 text-sm font-semibold text-slate-950 transition hover:bg-amber-400"
+                    >
+                      {treasuryQuery.data.reconciliation.withdrawals_paused ? 'Resume Withdrawals' : 'Pause Withdrawals'}
+                    </button>
+                  </div>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-4">
                   {[
@@ -1694,6 +1789,46 @@ export default function OpsConsolePage() {
                         </button>
                       )}
                     </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-3 rounded-2xl border border-brand-border bg-brand-surface p-6">
+                <h2 className="text-lg font-semibold text-slate-100">Independent Incident Switches (PRD Page 20)</h2>
+                <div className="grid gap-3 sm:grid-cols-5">
+                  {([
+                    { key: 'onboarding', label: 'Onboarding', paused: Boolean(adminQuery.data.active_config.onboarding_paused) },
+                    { key: 'trading', label: 'New Orders', paused: Boolean(adminQuery.data.active_config.trading_paused) },
+                    { key: 'deposits', label: 'Deposits', paused: Boolean(adminQuery.data.active_config.deposits_paused) },
+                    { key: 'releases', label: 'Releases', paused: Boolean(adminQuery.data.active_config.releases_paused) },
+                    { key: 'withdrawals', label: 'Withdrawals', paused: Boolean(adminQuery.data.active_config.withdrawals_paused) },
+                  ] as const).map((sw) => (
+                    <button
+                      key={sw.key}
+                      type="button"
+                      onClick={async () => {
+                        await apiFetch('/v1/ops/admin', {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            action: 'SET_INCIDENT_SWITCH',
+                            switch_name: sw.key,
+                            paused: !sw.paused,
+                            reason: `Incident toggle for ${sw.label}`,
+                          }),
+                        });
+                        setNotice(`${sw.label} ${!sw.paused ? 'PAUSED' : 'RESUMED'}.`);
+                        void adminQuery.refetch();
+                        void overviewQuery.refetch();
+                      }}
+                      className={`min-h-[56px] rounded-xl border p-3 text-left text-xs font-semibold transition ${
+                        sw.paused
+                          ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                          : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                      }`}
+                    >
+                      <div>{sw.label}</div>
+                      <div className="mt-0.5 font-mono text-[11px]">{sw.paused ? 'PAUSED' : 'ENABLED'}</div>
+                    </button>
                   ))}
                 </div>
               </div>

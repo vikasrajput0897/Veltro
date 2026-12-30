@@ -10,16 +10,21 @@ import {
   ArrowUpRight,
   Check,
   Copy,
+  Download,
   FileSpreadsheet,
   ShieldCheck,
 } from 'lucide-react';
 import { MemberShell, useMemberProfile } from '@/components/MemberShell';
 import { ChallengeModal } from '@/components/ChallengeModal';
-import { apiFetch, newIdempotencyKey, useOnlineStatus } from '@/lib/api-client';
+import { PaginationBar, type PaginationMeta } from '@/components/PaginationBar';
+import { apiDownload, apiFetch, newIdempotencyKey, useOnlineStatus } from '@/lib/api-client';
 
 interface WalletPayload {
   network: string;
   withdrawal_fee: string;
+  min_withdrawal?: string;
+  max_withdrawal?: string;
+  daily_withdrawal_limit?: string;
   min_deposit: string;
   withdrawal_hold_until: string | null;
   balances: { available: string; reserved: string; pending_deposits: string };
@@ -63,10 +68,17 @@ interface WalletPayload {
     created_utc: string | null;
     created_ist: string | null;
   }>;
+  pagination?: {
+    statement: PaginationMeta;
+    deposits: PaginationMeta;
+    withdrawals: PaginationMeta;
+  };
 }
 
 interface DepositAddrPayload {
   network: string;
+  tron_network?: string;
+  deposit_mode?: string;
   token_contract: string;
   minimum_deposit: string;
   required_confirmations: number;
@@ -85,6 +97,7 @@ function WalletContent() {
     | 'AVAILABLE'
     | 'RESERVED'
     | 'PENDING_DEPOSIT';
+  const page = Math.max(1, Number(searchParams.get('page') ?? 1) || 1);
 
   const { data: meData, error: meError, reload: reloadMe } = useMemberProfile({
     redirectToLoginOn401: true,
@@ -94,6 +107,9 @@ function WalletContent() {
 
   const [networkAckChecked, setNetworkAckChecked] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState(false);
+  const [txHashInput, setTxHashInput] = useState('');
+  const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
+  const [verifyErr, setVerifyErr] = useState<string | null>(null);
   const [simAmt, setSimAmt] = useState('100.00');
   const [simMode, setSimMode] = useState<'CONFIRMED' | 'PENDING' | 'WRONG_ASSET' | 'REORG'>('CONFIRMED');
   const [simNotice, setSimNotice] = useState<string | null>(null);
@@ -103,16 +119,18 @@ function WalletContent() {
   const [wdIdemKey, setWdIdemKey] = useState(() => newIdempotencyKey('wdr'));
   const [wdStatus, setWdStatus] = useState<string | null>(null);
 
-  function setWalletView(nextTab: string, nextBucket = bucketFilter) {
+  function setWalletView(nextTab: string, nextBucket = bucketFilter, nextPage = 1) {
     const qs = new URLSearchParams();
     qs.set('tab', nextTab);
     if (nextBucket !== 'ALL') qs.set('bucket', nextBucket);
+    if (nextPage > 1) qs.set('page', String(nextPage));
     router.replace(`/wallet?${qs.toString()}`);
   }
 
   const walletQuery = useQuery({
-    queryKey: ['wallet', bucketFilter],
-    queryFn: () => apiFetch<WalletPayload>(`/v1/wallet?bucket=${bucketFilter}`),
+    queryKey: ['wallet', bucketFilter, page],
+    queryFn: () => apiFetch<WalletPayload>(`/v1/wallet?bucket=${bucketFilter}&page=${page}&limit=15`),
+    placeholderData: (prev) => prev,
   });
 
   const depositAddrQuery = useQuery({
@@ -123,6 +141,32 @@ function WalletContent() {
   const ackMutation = useMutation({
     mutationFn: () => apiFetch<DepositAddrPayload>('/v1/wallet/deposit-address', { method: 'POST' }),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['wallet'] }),
+  });
+
+  const verifyDepMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ status: string; amount_usdt: string; confirmations: number; required_confirmations: number; network: string }>(
+        '/v1/wallet/verify-deposit',
+        {
+          method: 'POST',
+          body: JSON.stringify({ tx_hash: txHashInput.trim() }),
+        }
+      ),
+    onSuccess: (res) => {
+      setVerifyErr(null);
+      setVerifyNotice(
+        res.status === 'CONFIRMED'
+          ? `Verified! ${res.amount_usdt} USDT (${res.confirmations}/${res.required_confirmations} conf on ${res.network}) credited to your wallet.`
+          : `Found on ${res.network}! ${res.amount_usdt} USDT pending (${res.confirmations}/${res.required_confirmations} confirmations).`
+      );
+      setTxHashInput('');
+      void queryClient.invalidateQueries({ queryKey: ['wallet'] });
+      reloadMe();
+    },
+    onError: (e) => {
+      setVerifyNotice(null);
+      setVerifyErr(e instanceof Error ? e.message : 'Verification failed');
+    },
   });
 
   const simDepMutation = useMutation({
@@ -358,6 +402,32 @@ function WalletContent() {
                     )}
                   </div>
 
+                  <div className="space-y-2.5 rounded-xl border border-[#0ECB81]/30 bg-[#0ECB81]/[0.06] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#0ECB81]">
+                      <span>Verify On-Chain Deposit (TronGrid · {depInfo.tron_network?.toUpperCase() ?? 'TRON'})</span>
+                      <span className="font-mono text-[11px] text-[#848E9C]">Paste Tx Hash after sending</span>
+                    </div>
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        type="text"
+                        value={txHashInput}
+                        onChange={(e) => setTxHashInput(e.target.value)}
+                        placeholder="64-character TRON transaction hash"
+                        className="min-h-[42px] flex-1 rounded-lg border border-[#1E2329] bg-black px-3 font-mono text-xs text-white placeholder-[#5E6673]"
+                      />
+                      <button
+                        type="button"
+                        disabled={verifyDepMutation.isPending || !txHashInput.trim() || staleOrOffline}
+                        onClick={() => verifyDepMutation.mutate()}
+                        className="min-h-[42px] rounded-lg bg-[#0ECB81] px-4 text-xs font-bold text-black transition hover:bg-[#16D98F] disabled:opacity-50"
+                      >
+                        {verifyDepMutation.isPending ? 'Checking...' : 'Verify Deposit'}
+                      </button>
+                    </div>
+                    {verifyNotice && <div className="text-xs font-semibold text-[#0ECB81]">{verifyNotice}</div>}
+                    {verifyErr && <div className="text-xs font-medium text-rose-300">{verifyErr}</div>}
+                  </div>
+
                   <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] p-4">
                     <div className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
                       Sandbox Deposit Simulator
@@ -423,6 +493,12 @@ function WalletContent() {
                     </div>
                   </div>
                 ))}
+                <PaginationBar
+                  pagination={wallet.pagination?.deposits}
+                  onPageChange={(nextPage) => setWalletView('deposit', bucketFilter, nextPage)}
+                  isFetching={walletQuery.isFetching}
+                  itemLabel="deposits"
+                />
               </div>
             )}
           </section>
@@ -431,6 +507,20 @@ function WalletContent() {
         {tab === 'withdraw' && wallet && (
           <section className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-6">
             <h2 className="text-lg font-semibold text-slate-100">Withdraw USDT ({wallet.network})</h2>
+            <div className="flex flex-wrap gap-2 text-xs text-[#848E9C]">
+              <span className="rounded-full border border-[#1E2329] bg-[#14181D] px-3 py-1">
+                Min: <strong className="font-mono text-white">{wallet.min_withdrawal ?? '5.00'} USDT</strong>
+              </span>
+              <span className="rounded-full border border-[#1E2329] bg-[#14181D] px-3 py-1">
+                Max / tx: <strong className="font-mono text-white">{wallet.max_withdrawal ?? '500.00'} USDT</strong>
+              </span>
+              <span className="rounded-full border border-[#1E2329] bg-[#14181D] px-3 py-1">
+                24h limit: <strong className="font-mono text-white">{wallet.daily_withdrawal_limit ?? '1000.00'} USDT</strong>
+              </span>
+              <span className="rounded-full border border-[#0ECB81]/25 bg-[#0ECB81]/10 px-3 py-1 text-[#0ECB81]">
+                Fee deducted: <strong className="font-mono">{wallet.withdrawal_fee} USDT</strong>
+              </span>
+            </div>
             {holdActive && (
               <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/10 p-3.5 text-sm text-amber-200">
                 <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
@@ -517,6 +607,12 @@ function WalletContent() {
                     </div>
                   </div>
                 ))}
+                <PaginationBar
+                  pagination={wallet.pagination?.withdrawals}
+                  onPageChange={(nextPage) => setWalletView('withdraw', bucketFilter, nextPage)}
+                  isFetching={walletQuery.isFetching}
+                  itemLabel="withdrawals"
+                />
               </div>
             )}
           </section>
@@ -526,7 +622,15 @@ function WalletContent() {
           <section className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2 className="text-lg font-semibold text-slate-100">Ledger Statement</h2>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void apiDownload('/v1/wallet/export', 'veltro-wallet-ledger.csv')}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-brand-border bg-brand-elevated px-3 text-xs font-medium text-slate-200 hover:bg-[#1F2735]"
+                >
+                  <Download className="h-3.5 w-3.5 text-emerald-400" />
+                  Export CSV
+                </button>
                 {(['ALL', 'AVAILABLE', 'RESERVED', 'PENDING_DEPOSIT'] as const).map((b) => (
                   <button
                     key={b}
@@ -593,6 +697,12 @@ function WalletContent() {
                 </tbody>
               </table>
             </div>
+            <PaginationBar
+              pagination={wallet.pagination?.statement}
+              onPageChange={(nextPage) => setWalletView('statement', bucketFilter, nextPage)}
+              isFetching={walletQuery.isFetching}
+              itemLabel="entries"
+            />
           </section>
         )}
       </div>

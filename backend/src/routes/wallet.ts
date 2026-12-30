@@ -3,17 +3,20 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../db/prisma.js';
 import { ApiError, asyncHandler, reqId } from '../http/errors.js';
+import { buildPaginationMeta, parsePagination } from '../http/pagination.js';
 import { requireMember, type AuthedRequest } from '../auth/session.js';
 import { executeIdempotent, sendIdempotentJson } from '../http/idempotency.js';
 import { getUserUsdtBalances, userAccountKey } from '../domain/ledger.js';
-import { formatUsdt } from '../domain/money.js';
-import { getActivePlatformConfig } from '../modules/config.js';
+import { formatUsdt, parseUsdtToUnits } from '../domain/money.js';
+import { assertDepositsAllowed, getActivePlatformConfig } from '../modules/config.js';
 import { formatUtcAndIst } from '../modules/receipts.js';
+import { buildCsv } from '../modules/csv.js';
 import {
   applyCustodyWithdrawalStatusEvent,
   createWithdrawalService,
   getOrInitDepositDetails,
   ingestCustodyDepositEvent,
+  verifyAndCreditUserTronDeposit,
 } from '../modules/wallet.js';
 import { verifyIncomingCustodyWebhook } from '../modules/custody.js';
 import { env } from '../config/env.js';
@@ -26,8 +29,9 @@ walletRouter.get(
   asyncHandler(async (req, res) => {
     const actor = (req as AuthedRequest).actor!;
     const bucketParam = String(req.query.bucket ?? 'ALL').toUpperCase();
+    const { page, limit, skip } = parsePagination(req.query, { limit: 15, maxLimit: 50 });
     const cfg = await getActivePlatformConfig();
-    const [balances, accounts, deposits, withdrawals] = await Promise.all([
+    const [balances, accounts, deposits, totalDeposits, withdrawals, totalWithdrawals] = await Promise.all([
       getUserUsdtBalances(prisma, actor.userId),
       prisma.ledgerAccount.findMany({
         where: {
@@ -44,67 +48,61 @@ walletRouter.get(
       prisma.depositTransaction.findMany({
         where: { userId: actor.userId },
         orderBy: { createdAt: 'desc' },
-        take: 25,
+        skip,
+        take: limit,
       }),
+      prisma.depositTransaction.count({ where: { userId: actor.userId } }),
       prisma.withdrawalRequest.findMany({
         where: { userId: actor.userId },
         orderBy: { createdAt: 'desc' },
-        take: 25,
+        skip,
+        take: limit,
       }),
+      prisma.withdrawalRequest.count({ where: { userId: actor.userId } }),
     ]);
 
-    const availAcct = accounts.find((a) => a.accountKind === 'AVAILABLE');
-    const reservedAcct = accounts.find((a) => a.accountKind === 'RESERVED');
-    const pendingAcct = accounts.find((a) => a.accountKind === 'PENDING_DEPOSIT');
+    const accountKindById = new Map(accounts.map((a) => [a.id, a.accountKind as 'AVAILABLE' | 'RESERVED' | 'PENDING_DEPOSIT']));
+    const targetAccountIds = accounts
+      .filter((a) => bucketParam === 'ALL' || a.accountKind === bucketParam)
+      .map((a) => a.id);
 
-    const [availPostings, reservedPostings, pendingPostings] = await Promise.all([
-      availAcct
-        ? prisma.posting.findMany({
-            where: { accountId: availAcct.id },
-            include: { journal: { include: { order: { select: { id: true, publicOrderId: true } } } } },
-            orderBy: { createdAt: 'desc' },
-            take: 50,
-          })
+    const [pagedPostings, totalPostings] =
+      targetAccountIds.length > 0
+        ? await Promise.all([
+            prisma.posting.findMany({
+              where: { accountId: { in: targetAccountIds } },
+              include: { journal: { include: { order: { select: { id: true, publicOrderId: true } } } } },
+              orderBy: { createdAt: 'desc' },
+              skip,
+              take: limit,
+            }),
+            prisma.posting.count({ where: { accountId: { in: targetAccountIds } } }),
+          ])
+        : [[], 0];
+
+    const depIds = [...new Set(pagedPostings.map((p) => p.journal.depositId).filter((v): v is string => Boolean(v)))];
+    const wdIds = [...new Set(pagedPostings.map((p) => p.journal.withdrawalId).filter((v): v is string => Boolean(v)))];
+    const [stmtDeps, stmtWds] = await Promise.all([
+      depIds.length > 0
+        ? prisma.depositTransaction.findMany({ where: { id: { in: depIds } }, select: { id: true, txHash: true } })
         : Promise.resolve([]),
-      reservedAcct
-        ? prisma.posting.findMany({
-            where: { accountId: reservedAcct.id },
-            include: { journal: { include: { order: { select: { id: true, publicOrderId: true } } } } },
-            orderBy: { createdAt: 'desc' },
-            take: 50,
-          })
-        : Promise.resolve([]),
-      pendingAcct
-        ? prisma.posting.findMany({
-            where: { accountId: pendingAcct.id },
-            include: { journal: true },
-            orderBy: { createdAt: 'desc' },
-            take: 25,
-          })
+      wdIds.length > 0
+        ? prisma.withdrawalRequest.findMany({ where: { id: { in: wdIds } }, select: { id: true, txHash: true, publicRef: true } })
         : Promise.resolve([]),
     ]);
+    const depById = new Map(stmtDeps.map((d) => [d.id, d]));
+    const wdById = new Map(stmtWds.map((w) => [w.id, w]));
 
-    const depById = new Map(deposits.map((d) => [d.id, d]));
-    const wdById = new Map(withdrawals.map((w) => [w.id, w]));
-
-    const mapPosting = (
-      p: {
-        id: string;
-        signedUnits: bigint;
-        asset: string;
-        createdAt: Date;
-        journal: {
-          kind: string;
-          operationKey: string;
-          description: string;
-          depositId: string | null;
-          withdrawalId: string | null;
-          order?: { id: string; publicOrderId: string } | null;
-        };
-      },
-      bucket: 'AVAILABLE' | 'RESERVED' | 'PENDING_DEPOSIT',
-      status: string
-    ) => {
+    const allStatement = pagedPostings.map((p) => {
+      const bucket = accountKindById.get(p.accountId) ?? 'AVAILABLE';
+      const status =
+        bucket === 'AVAILABLE'
+          ? 'POSTED'
+          : bucket === 'RESERVED'
+            ? 'RESERVED_LEDGER'
+            : p.signedUnits >= 0n
+              ? 'PENDING_FINALITY'
+              : 'CONFIRMED_PROMOTED';
       const times = formatUtcAndIst(p.createdAt);
       const dep = p.journal.depositId ? depById.get(p.journal.depositId) : undefined;
       const wd = p.journal.withdrawalId ? wdById.get(p.journal.withdrawalId) : undefined;
@@ -125,23 +123,19 @@ walletRouter.get(
         time_utc: times.utc,
         time_ist: times.ist,
       };
-    };
+    });
 
-    const allStatement = [
-      ...availPostings.map((p) => mapPosting(p, 'AVAILABLE', 'POSTED')),
-      ...reservedPostings.map((p) => mapPosting(p, 'RESERVED', 'RESERVED_LEDGER')),
-      ...pendingPostings.map((p) =>
-        mapPosting(p, 'PENDING_DEPOSIT', p.signedUnits >= 0n ? 'PENDING_FINALITY' : 'CONFIRMED_PROMOTED')
-      ),
-    ]
-      .filter((row) => bucketParam === 'ALL' || row.bucket === bucketParam)
-      .sort((a, b) => b.time.localeCompare(a.time));
+    const envFeeUnits = parseUsdtToUnits(env.WITHDRAWAL_FEE_USDT);
+    const effectiveFeeUnits = cfg.withdrawalFeeUnits > envFeeUnits ? cfg.withdrawalFeeUnits : envFeeUnits;
 
     res.json({
       asset: 'USDT',
       network: cfg.enabledNetwork,
       token_contract: cfg.tokenContract,
-      withdrawal_fee: formatUsdt(cfg.withdrawalFeeUnits, 2),
+      withdrawal_fee: formatUsdt(effectiveFeeUnits, 2),
+      min_withdrawal: formatUsdt(parseUsdtToUnits(env.MIN_WITHDRAWAL_USDT), 2),
+      max_withdrawal: formatUsdt(parseUsdtToUnits(env.MAX_AUTO_WITHDRAWAL_USDT), 2),
+      daily_withdrawal_limit: formatUsdt(parseUsdtToUnits(env.DAILY_WITHDRAWAL_LIMIT_USDT), 2),
       min_deposit: formatUsdt(cfg.minDepositUnits, 2),
       withdrawal_hold_until: actor.withdrawalHoldUntil?.toISOString() ?? null,
       balances: {
@@ -184,7 +178,55 @@ walletRouter.get(
           created_ist: times.ist,
         };
       }),
+      pagination: {
+        statement: buildPaginationMeta(page, limit, totalPostings),
+        deposits: buildPaginationMeta(page, limit, totalDeposits),
+        withdrawals: buildPaginationMeta(page, limit, totalWithdrawals),
+      },
     });
+  })
+);
+
+walletRouter.get(
+  '/wallet/export',
+  requireMember,
+  asyncHandler(async (req, res) => {
+    const actor = (req as AuthedRequest).actor!;
+    const accounts = await prisma.ledgerAccount.findMany({
+      where: {
+        ownerKey: {
+          in: [
+            userAccountKey(actor.userId, 'AVAILABLE'),
+            userAccountKey(actor.userId, 'RESERVED'),
+            userAccountKey(actor.userId, 'PENDING_DEPOSIT'),
+          ],
+        },
+      },
+      select: { id: true, accountKind: true },
+    });
+    const acctKind = new Map(accounts.map((a) => [a.id, a.accountKind]));
+    const postings = await prisma.posting.findMany({
+      where: { accountId: { in: accounts.map((a) => a.id) } },
+      include: { journal: { include: { order: { select: { publicOrderId: true } } } } },
+      orderBy: { createdAt: 'desc' },
+      take: 500,
+    });
+    const csv = buildCsv(
+      ['bucket', 'type', 'signed_usdt', 'asset', 'order_id', 'ref', 'created_utc'],
+      postings.map((p) => [
+        acctKind.get(p.accountId) ?? '',
+        p.journal.kind,
+        `${p.signedUnits >= 0n ? '+' : ''}${formatUsdt(p.signedUnits, 6)}`,
+        p.asset,
+        p.journal.order?.publicOrderId ?? '',
+        p.journal.operationKey,
+        p.createdAt.toISOString(),
+      ])
+    );
+    res.setHeader('content-type', 'text/csv; charset=utf-8');
+    res.setHeader('content-disposition', 'attachment; filename="veltro-wallet-ledger.csv"');
+    res.setHeader('cache-control', 'no-store');
+    res.send(csv);
   })
 );
 
@@ -201,8 +243,29 @@ walletRouter.post(
   '/wallet/deposit-address',
   requireMember,
   asyncHandler(async (req, res) => {
+    await assertDepositsAllowed();
     const actor = (req as AuthedRequest).actor!;
     res.json(await getOrInitDepositDetails(actor.userId, true));
+  })
+);
+
+walletRouter.post(
+  '/wallet/verify-deposit',
+  requireMember,
+  asyncHandler(async (req, res) => {
+    await assertDepositsAllowed();
+    const actor = (req as AuthedRequest).actor!;
+    const requestId = reqId(req);
+    const { tx_hash } = z
+      .object({ tx_hash: z.string().trim().min(60).max(80) })
+      .parse(req.body ?? {});
+
+    const result = await verifyAndCreditUserTronDeposit({
+      userId: actor.userId,
+      txHash: tx_hash,
+      requestId,
+    });
+    res.json(result);
   })
 );
 
@@ -210,6 +273,7 @@ walletRouter.post(
   '/wallet/simulate-deposit',
   requireMember,
   asyncHandler(async (req, res) => {
+    await assertDepositsAllowed();
     if (!env.SANDBOX_MODE) throw new ApiError(403, 'SANDBOX_ONLY', 'Sandbox mode only');
     const actor = (req as AuthedRequest).actor!;
     const requestId = reqId(req);

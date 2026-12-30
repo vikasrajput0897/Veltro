@@ -12,7 +12,6 @@ cp .env.example .env
 npm install
 npm --workspace=backend run db:generate
 npm run db:deploy
-npm run db:seed
 
 # Launch unified Next.js + Express /v1 API + Embedded Outbox Worker on http://localhost:3000
 npm run dev
