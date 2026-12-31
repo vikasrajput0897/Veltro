@@ -23,6 +23,7 @@ import {
 } from '../security/jwt.js';
 
 export const STAFF_ROLES: UserRole[] = ['SUPPORT', 'COMPLIANCE', 'TREASURY', 'ADMIN'];
+export const MAX_ACTIVE_SESSIONS = 6;
 
 export interface AuthenticatedActor {
   userId: string;
@@ -132,6 +133,25 @@ export async function createSessionTokens(params: {
       expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_SEC * 1000),
     },
   });
+
+  // Retain only the latest MAX_ACTIVE_SESSIONS active sessions per user/audience
+  const overflowSessions = await prisma.authSession.findMany({
+    where: {
+      userId: params.userId,
+      audience: params.audience,
+      revokedAt: null,
+      expiresAt: { gt: new Date() },
+    },
+    orderBy: [{ lastSeenAt: 'desc' }, { createdAt: 'desc' }],
+    skip: MAX_ACTIVE_SESSIONS,
+    select: { id: true },
+  });
+  if (overflowSessions.length > 0) {
+    await prisma.authSession.updateMany({
+      where: { id: { in: overflowSessions.map((s) => s.id) } },
+      data: { revokedAt: new Date() },
+    });
+  }
 
   return { sessionId, accessToken, refreshToken };
 }

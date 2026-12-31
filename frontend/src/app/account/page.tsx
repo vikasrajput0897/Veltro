@@ -8,21 +8,72 @@ import {
   AlertTriangle,
   Bell,
   Building2,
-  CheckCircle2,
+  Clock,
   ExternalLink,
-  Fingerprint,
+  Globe,
   HelpCircle,
-  Laptop,
   LogOut,
+  Monitor,
   Plus,
   QrCode,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   User,
 } from 'lucide-react';
 import { formatKycStatusLabel, kycBadgeClass, MemberShell, useMemberProfile } from '@/components/MemberShell';
 import { ChallengeModal } from '@/components/ChallengeModal';
+import { PaginationBar } from '@/components/PaginationBar';
 import { apiFetch, setStoredToken } from '@/lib/api-client';
+
+const MAX_DISPLAY_SESSIONS = 6;
+const SESSIONS_PER_PAGE = 3;
+
+function formatDeviceSession(deviceLabel: string, userAgent?: string): {
+  title: string;
+  isMobile: boolean;
+} {
+  const raw = (userAgent || deviceLabel || '').trim();
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(raw);
+
+  let browser = 'Browser Session';
+  if (/Edg\//i.test(raw)) browser = 'Microsoft Edge';
+  else if (/OPR\/|Opera/i.test(raw)) browser = 'Opera';
+  else if (/Chrome\//i.test(raw) && !/Chromium/i.test(raw)) browser = 'Google Chrome';
+  else if (/Firefox\//i.test(raw)) browser = 'Firefox';
+  else if (/Safari\//i.test(raw) && !/Chrome\//i.test(raw)) browser = 'Safari';
+  else if (/curl|python|postman/i.test(raw)) browser = 'API Client';
+  else if (raw && !raw.startsWith('Mozilla/')) browser = raw.slice(0, 28);
+
+  let os = '';
+  if (/Windows NT 10\.0/i.test(raw)) os = 'Windows';
+  else if (/Windows/i.test(raw)) os = 'Windows';
+  else if (/iPhone/i.test(raw)) os = 'iPhone';
+  else if (/iPad/i.test(raw)) os = 'iPad';
+  else if (/Android/i.test(raw)) os = 'Android';
+  else if (/Mac OS X|Macintosh/i.test(raw)) os = 'macOS';
+  else if (/Linux/i.test(raw)) os = 'Linux';
+
+  return {
+    title: os ? `${browser} · ${os}` : browser,
+    isMobile,
+  };
+}
+
+function formatSessionTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return 'Active recently';
+  const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return date.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 interface MyBid {
   id: string;
@@ -84,8 +135,10 @@ export default function AccountPage() {
   const [ifscCode, setIfscCode] = useState('');
   const [replaceMethodId, setReplaceMethodId] = useState<string | null>(null);
   const [bankChallengeOpen, setBankChallengeOpen] = useState(false);
-  const [totpCode, setTotpCode] = useState('');
   const [aliasInput, setAliasInput] = useState('');
+  const [sessionsPage, setSessionsPage] = useState(1);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+  const [revokingOthers, setRevokingOthers] = useState(false);
 
   const kycQuery = useQuery({
     queryKey: ['member', 'kyc'],
@@ -96,18 +149,6 @@ export default function AccountPage() {
   const myBidsQuery = useQuery({
     queryKey: ['market', 'my-bids'],
     queryFn: () => apiFetch<{ bids: MyBid[] }>('/v1/bids?asset=USDT&fiat=INR&side=buy&mine=true'),
-    enabled: Boolean(meData),
-  });
-
-  const securityQuery = useQuery({
-    queryKey: ['member', 'security'],
-    queryFn: () =>
-      apiFetch<{
-        totp_enabled: boolean;
-        passkey_registered: boolean;
-        secret: string | null;
-        qr_data_url: string | null;
-      }>('/v1/auth/security'),
     enabled: Boolean(meData),
   });
 
@@ -266,6 +307,14 @@ export default function AccountPage() {
   }
 
   const reqActions = new Set(meData?.required_actions ?? []);
+  const latestSessions = (meData?.sessions ?? []).slice(0, MAX_DISPLAY_SESSIONS);
+  const totalSessionPages = Math.max(1, Math.ceil(latestSessions.length / SESSIONS_PER_PAGE));
+  const currentSessionsPage = Math.min(sessionsPage, totalSessionPages);
+  const pagedSessions = latestSessions.slice(
+    (currentSessionsPage - 1) * SESSIONS_PER_PAGE,
+    currentSessionsPage * SESSIONS_PER_PAGE
+  );
+  const otherSessionCount = latestSessions.filter((s) => !s.is_current).length;
 
   return (
     <MemberShell meData={meData} meError={meError} onRetryMe={reloadMe}>
@@ -295,8 +344,7 @@ export default function AccountPage() {
               : []),
             { href: '#bank-methods', label: 'Bank Payment Methods', actionNeeded: reqActions.has('ADD_BANK_METHOD') },
             { href: '#buyer-bids', label: 'Buyer & My Bids', actionNeeded: false },
-            { href: '#security-2fa', label: '2FA & Passkey', actionNeeded: reqActions.has('ENABLE_AUTHENTICATOR') },
-            { href: '#devices', label: 'Active Devices', actionNeeded: false },
+            { href: '#devices', label: 'Active Sessions', actionNeeded: false },
             { href: '#alerts', label: 'Alerts', actionNeeded: false },
             { href: '#support', label: 'Support', actionNeeded: false },
           ].map((sec) => (
@@ -774,105 +822,152 @@ export default function AccountPage() {
           ))}
         </section>
 
-        {/* 5. Security, Active Devices, Alerts, Support & Sign Out */}
+        {/* 5. Active Sessions, Alerts, Support & Sign Out */}
         <div className="grid gap-6 lg:grid-cols-2">
-          <section id="security-2fa" className="space-y-4 rounded-2xl border border-brand-border bg-brand-surface p-6">
-            <div className="flex items-center gap-2 font-semibold text-slate-100">
-              <CheckCircle2 className="h-5 w-5 text-emerald-400" />
-              2FA Authenticator &amp; Passkey Enrollment
-            </div>
-
-            {securityQuery.data?.totp_enabled ? (
-              <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3 text-sm font-medium text-emerald-300">
-                Authenticator TOTP is active.
-              </div>
-            ) : securityQuery.data?.qr_data_url ? (
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  await apiFetch('/v1/auth/security', {
-                    method: 'POST',
-                    body: JSON.stringify({ code: totpCode }),
-                  });
-                  setNotice('TOTP enabled.');
-                  void securityQuery.refetch();
-                  reloadMe();
-                }}
-                className="space-y-2"
-              >
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={securityQuery.data.qr_data_url} alt="TOTP QR" className="h-28 w-28 rounded-lg bg-white p-1" />
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    maxLength={6}
-                    value={totpCode}
-                    onChange={(e) => setTotpCode(e.target.value)}
-                    placeholder="6-digit code"
-                    className="min-h-[44px] flex-1 rounded-xl border border-brand-border bg-brand-elevated px-3 font-mono text-slate-100"
-                  />
-                  <button
-                    type="submit"
-                    className="min-h-[44px] rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-slate-950"
-                  >
-                    Verify TOTP
-                  </button>
+          <section
+            id="devices"
+            className="flex flex-col overflow-hidden rounded-2xl border border-[#1E2329] bg-[#0B0E11]"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#1E2329] p-6 pb-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#0ECB81]/25 bg-[#0ECB81]/10">
+                  <Monitor className="h-5 w-5 text-[#0ECB81]" />
                 </div>
-              </form>
-            ) : null}
-
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-border bg-brand-elevated/60 p-3">
-              <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
-                <Fingerprint className="h-4 w-4 text-emerald-400" />
-                <span>
-                  Passkey: {securityQuery.data?.passkey_registered ? 'Enrolled' : 'Not enrolled'}
-                </span>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base font-semibold text-white">Active Sessions</h2>
+                    <span className="rounded-full border border-[#1E2329] bg-[#14181D] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#848E9C] tabular-nums">
+                      {latestSessions.length} / {MAX_DISPLAY_SESSIONS}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-[#848E9C]">
+                    Only the latest {MAX_DISPLAY_SESSIONS} signed-in sessions are kept active.
+                  </p>
+                </div>
               </div>
-              {!securityQuery.data?.passkey_registered && (
+
+              {otherSessionCount > 0 && (
                 <button
                   type="button"
+                  disabled={revokingOthers}
                   onClick={async () => {
-                    await apiFetch('/v1/auth/security', {
-                      method: 'POST',
-                      body: JSON.stringify({ action: 'enroll_passkey_sim' }),
-                    });
-                    setNotice('Passkey enrolled.');
-                    void securityQuery.refetch();
-                    reloadMe();
+                    setRevokingOthers(true);
+                    setErrMsg(null);
+                    try {
+                      await apiFetch('/v1/auth/me?revoke_others=true', { method: 'DELETE' });
+                      setSessionsPage(1);
+                      setNotice('Signed out of all other active sessions.');
+                      reloadMe();
+                    } catch (err) {
+                      setErrMsg(err instanceof Error ? err.message : 'Unable to revoke sessions');
+                    } finally {
+                      setRevokingOthers(false);
+                    }
                   }}
-                  className="min-h-[44px] rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-slate-950"
+                  className="min-h-[34px] rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
                 >
-                  Enroll Passkey
+                  {revokingOthers ? 'Signing out...' : 'Sign out others'}
                 </button>
               )}
             </div>
 
-            <div id="devices" className="space-y-2 border-t border-brand-border pt-3">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-                <Laptop className="h-4 w-4 text-emerald-400" />
-                Active Devices
-              </div>
-              {meData?.sessions.map((s) => (
-                <div key={s.id} className="flex items-center justify-between rounded-xl border border-brand-border bg-brand-elevated/40 p-2.5 text-xs text-slate-300">
-                  <span className="truncate">
-                    {s.device_label.slice(0, 32)} {s.is_current && '(Current)'}
-                  </span>
-                  {!s.is_current && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await apiFetch(`/v1/auth/me?session_id=${encodeURIComponent(s.id)}`, {
-                          method: 'DELETE',
-                        });
-                        reloadMe();
-                      }}
-                      className="min-h-[36px] px-2 font-semibold text-rose-300"
-                    >
-                      Revoke
-                    </button>
-                  )}
+            <div className="flex-1 space-y-2.5 p-6">
+              {pagedSessions.length === 0 ? (
+                <div className="rounded-xl border border-[#1E2329] bg-[#14181D]/60 p-6 text-center text-xs text-[#848E9C]">
+                  No active login sessions found.
                 </div>
-              ))}
+              ) : (
+                pagedSessions.map((s) => {
+                  const dev = formatDeviceSession(s.device_label, s.user_agent);
+                  const DeviceIcon = dev.isMobile ? Smartphone : Monitor;
+                  const cleanIp = s.ip_address && s.ip_address !== 'unknown' ? s.ip_address : 'Unknown IP';
+                  return (
+                    <div
+                      key={s.id}
+                      className={`flex items-center justify-between gap-3 rounded-xl border p-3.5 transition ${
+                        s.is_current
+                          ? 'border-[#0ECB81]/30 bg-[#0ECB81]/[0.06]'
+                          : 'border-[#1E2329] bg-[#14181D]/80 hover:border-[#2B3139]'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        <div
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${
+                            s.is_current
+                              ? 'border-[#0ECB81]/30 bg-[#0ECB81]/15 text-[#0ECB81]'
+                              : 'border-[#1E2329] bg-[#0B0E11] text-[#848E9C]'
+                          }`}
+                        >
+                          <DeviceIcon className="h-4 w-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-sm font-semibold text-white">
+                              {dev.title}
+                            </span>
+                            {s.is_current && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[#0ECB81]/30 bg-[#0ECB81]/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#0ECB81]">
+                                <span className="h-1.5 w-1.5 rounded-full bg-[#0ECB81]" />
+                                Current
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#848E9C]">
+                            <span className="inline-flex items-center gap-1 font-mono">
+                              <Globe className="h-3 w-3 text-[#5E6673]" />
+                              {cleanIp}
+                            </span>
+                            <span className="inline-flex items-center gap-1 tabular-nums">
+                              <Clock className="h-3 w-3 text-[#5E6673]" />
+                              {formatSessionTimestamp(s.last_seen_at)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {!s.is_current && (
+                        <button
+                          type="button"
+                          disabled={revokingSessionId === s.id}
+                          onClick={async () => {
+                            setRevokingSessionId(s.id);
+                            setErrMsg(null);
+                            try {
+                              await apiFetch(`/v1/auth/me?session_id=${encodeURIComponent(s.id)}`, {
+                                method: 'DELETE',
+                              });
+                              setNotice('Session revoked.');
+                              reloadMe();
+                            } catch (err) {
+                              setErrMsg(err instanceof Error ? err.message : 'Unable to revoke session');
+                            } finally {
+                              setRevokingSessionId(null);
+                            }
+                          }}
+                          className="shrink-0 min-h-[34px] rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                        >
+                          {revokingSessionId === s.id ? 'Revoking...' : 'Revoke'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="mt-auto">
+              <PaginationBar
+                pagination={{
+                  page: currentSessionsPage,
+                  limit: SESSIONS_PER_PAGE,
+                  total: latestSessions.length,
+                  total_pages: totalSessionPages,
+                  has_prev: currentSessionsPage > 1,
+                  has_next: currentSessionsPage < totalSessionPages,
+                }}
+                onPageChange={(nextPage) => setSessionsPage(nextPage)}
+                itemLabel="sessions"
+              />
             </div>
           </section>
 

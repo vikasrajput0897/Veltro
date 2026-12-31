@@ -80,8 +80,10 @@ export interface MePayload {
   sessions: Array<{
     id: string;
     device_label: string;
+    user_agent?: string;
     ip_address: string;
     is_current: boolean;
+    created_at?: string;
     last_seen_at: string;
   }>;
 }

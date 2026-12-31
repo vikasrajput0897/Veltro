@@ -29,6 +29,7 @@ import { formatUsdt } from '../domain/money.js';
 import {
   clearMemberCookies,
   createSessionTokens,
+  MAX_ACTIVE_SESSIONS,
   requireMember,
   resolveOptionalMember,
   revokeAllUserSessions,
@@ -443,8 +444,9 @@ authRouter.get(
         orderBy: { createdAt: 'desc' },
       }),
       prisma.authSession.findMany({
-        where: { userId: actor.userId, revokedAt: null, expiresAt: { gt: new Date() } },
-        orderBy: { lastSeenAt: 'desc' },
+        where: { userId: actor.userId, audience: 'MEMBER', revokedAt: null, expiresAt: { gt: new Date() } },
+        orderBy: [{ lastSeenAt: 'desc' }, { createdAt: 'desc' }],
+        take: MAX_ACTIVE_SESSIONS,
       }),
       prisma.kycCheck.findFirst({
         where: { userId: actor.userId, decision: 'PENDING' },
@@ -461,7 +463,6 @@ authRouter.get(
     const requiredActions: string[] = [];
     if (env.REQUIRE_KYC && user?.kycStatus !== 'APPROVED') requiredActions.push('COMPLETE_KYC');
     if (paymentMethods.filter((m) => m.status === 'ACTIVE').length === 0) requiredActions.push('ADD_BANK_METHOD');
-    if (!user?.totpEnabled && !user?.passkeyRegistered) requiredActions.push('ENABLE_AUTHENTICATOR');
 
     res.json({
       require_kyc: env.REQUIRE_KYC,
@@ -526,8 +527,10 @@ authRouter.get(
       sessions: sessions.map((s) => ({
         id: s.id,
         device_label: s.deviceLabel,
+        user_agent: s.userAgent,
         ip_address: s.ipAddress,
         is_current: s.id === actor.sessionId,
+        created_at: s.createdAt.toISOString(),
         last_seen_at: s.lastSeenAt.toISOString(),
       })),
     });
@@ -540,6 +543,19 @@ authRouter.delete(
   asyncHandler(async (req, res) => {
     const actor = (req as AuthedRequest).actor!;
     const sid = req.query.session_id as string | undefined;
+    const revokeOthers = req.query.revoke_others === 'true';
+    if (revokeOthers) {
+      await prisma.authSession.updateMany({
+        where: {
+          userId: actor.userId,
+          audience: 'MEMBER',
+          id: { not: actor.sessionId },
+          revokedAt: null,
+        },
+        data: { revokedAt: new Date() },
+      });
+      return res.json({ revoked: true, others_revoked: true });
+    }
     if (sid) {
       await prisma.authSession.findFirstOrThrow({ where: { id: sid, userId: actor.userId } });
       await revokeSession(sid);
